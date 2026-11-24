@@ -1,7 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import * as Linking from 'expo-linking';
 import { supabase } from '@/lib/supabase';
+import { getPasswordStrength, meetsPasswordRequirements } from '@/lib/password-rules';
 import { useAuth } from '@/providers/auth-provider';
-import { SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { SafeAreaView, ScrollView, StatusBar, StyleSheet, Text, TextInput, TouchableOpacity, View, type ScrollViewInstance } from 'react-native';
 
 type Book = { title: string; author: string; category: string; color: string; cover: string; pages: number; description: string };
 const books: Book[] = [
@@ -10,20 +12,32 @@ const books: Book[] = [
   { title: 'Dom Casmurro', author: 'Machado de Assis', category: 'Drama', color: '#778577', cover: 'DC', pages: 256, description: 'Bentinho revisita sua história de amor com Capitu em um dos grandes romances brasileiros.' },
   { title: 'A biblioteca da meia-noite', author: 'Matt Haig', category: 'Fantasia', color: '#60777A', cover: 'L', pages: 308, description: 'Entre a vida e a morte, Nora encontra uma biblioteca de vidas que poderia ter vivido.' },
   { title: 'Orgulho e preconceito', author: 'Jane Austen', category: 'Romance', color: '#A17D7A', cover: 'O&P', pages: 424, description: 'Elizabeth Bennet e Mr. Darcy enfrentam expectativas, orgulho e primeiras impressões.' },
+  { title: 'O Hobbit', author: 'J.R.R. Tolkien', category: 'Aventura', color: '#6D795D', cover: 'OH', pages: 310, description: 'Bilbo Bolseiro parte em uma jornada inesperada ao lado de anões e de um mago.' },
+  { title: 'Um Estudo em Vermelho', author: 'Arthur Conan Doyle', category: 'Mistério', color: '#7B6860', cover: 'EV', pages: 188, description: 'Sherlock Holmes e Watson investigam um crime que desafia a Scotland Yard.' },
+  { title: 'Quarto de Despejo', author: 'Carolina Maria de Jesus', category: 'Biografia', color: '#91755D', cover: 'QD', pages: 200, description: 'O diário de Carolina Maria de Jesus registra seu cotidiano e sua luta por dignidade.' },
+  { title: 'O Menino Maluquinho', author: 'Ziraldo', category: 'Infantil', color: '#D09B4A', cover: 'OM', pages: 112, description: 'As aventuras e descobertas de um menino criativo, divertido e cheio de energia.' },
+  { title: 'O Código Da Vinci', author: 'Dan Brown', category: 'Suspense', color: '#65727A', cover: 'CV', pages: 432, description: 'Robert Langdon segue pistas enigmáticas em uma investigação cheia de reviravoltas.' },
+  { title: 'Hábitos Atômicos', author: 'James Clear', category: 'Desenvolvimento pessoal', color: '#668276', cover: 'HA', pages: 320, description: 'Um guia prático sobre como pequenas mudanças podem transformar hábitos ao longo do tempo.' },
+  { title: 'Quatro Bons Mentirosos', author: 'Sarah Wishart', category: 'Suspense', color: '#19374A', cover: '4M', pages: 320, description: 'Quatro jovens guardam segredos que ameaçam mudar tudo o que acreditam saber.' },
+  { title: 'Jantar Secreto', author: 'Raphael Montes', category: 'Suspense', color: '#F4F1EC', cover: 'JS', pages: 368, description: 'Quatro amigos dividem um apartamento no Rio e acabam envolvidos em um negócio perigoso.' },
+  { title: 'Memórias Póstumas de Brás Cubas', author: 'Machado de Assis', category: 'Clássicos', color: '#D98942', cover: 'MC', pages: 256, description: 'Brás Cubas narra sua vida depois da morte, com ironia e observações sobre a sociedade.' },
+  { title: 'O Príncipe Cruel', author: 'Holly Black', category: 'Fantasia', color: '#E5D5B4', cover: 'PC', pages: 336, description: 'Jude tenta sobreviver às intrigas e disputas de poder no reino das fadas.' },
+  { title: 'A Revolução dos Bichos', author: 'George Orwell', category: 'Ficção', color: '#A92B25', cover: 'RB', pages: 152, description: 'Os animais de uma fazenda se rebelam e criam uma nova ordem que logo revela contradições.' },
 ];
-const categories = ['Todos', 'Ficção', 'Romance', 'Fantasia', 'Drama'];
+const categories = ['Todos', 'Ficção', 'Romance', 'Fantasia', 'Drama', 'Aventura', 'Mistério', 'Biografia', 'Infantil', 'Suspense', 'Clássicos', 'Desenvolvimento pessoal'];
+const featuredBookTitles = ['O pequeno príncipe', 'Quatro Bons Mentirosos', 'Jantar Secreto', 'Memórias Póstumas de Brás Cubas'];
 type Screen = 'Início' | 'Meus livros' | 'Explorar' | 'Perfil' | 'Entrar' | 'Cadastro' | 'Detalhes' | 'Configurações';
 
 export default function HomeScreen() {
   const [screen, setScreen] = useState<Screen>('Início');
-  const [authMode, setAuthMode] = useState<'Entrar' | 'Cadastro'>('Entrar');
+  const [authMode, setAuthMode] = useState<'Entrar' | 'Cadastro' | 'Recuperar senha'>('Entrar');
   const { session, loading: authLoading } = useAuth();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [previous, setPrevious] = useState<Screen>('Entrar');
   const [selected, setSelected] = useState<Book>(books[0]);
   const [category, setCategory] = useState('Todos');
   const [query, setQuery] = useState('');
-  const [borrowed, setBorrowed] = useState<string[]>(['O pequeno príncipe', '1984']);
+  const [borrowed, setBorrowed] = useState<string[]>(['O pequeno príncipe', '1984', 'Jantar Secreto', 'Dom Casmurro']);
   const [tab, setTab] = useState('Em andamento');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -31,7 +45,25 @@ export default function HomeScreen() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [registered, setRegistered] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [recoverySent, setRecoverySent] = useState(false);
+  const categoryScrollRef = useRef<ScrollViewInstance | null>(null);
+  const categoryScrollOffset = useRef(0);
+  const canScrollCategoriesBackRef = useRef(false);
+  const [canScrollCategoriesBack, setCanScrollCategoriesBack] = useState(false);
   const filtered = useMemo(() => books.filter(b => (category === 'Todos' || b.category === category) && `${b.title} ${b.author}`.toLowerCase().includes(query.toLowerCase())), [category, query]);
+  const updateCategoryScrollOffset = (offset: number) => {
+    categoryScrollOffset.current = offset;
+    const canGoBack = offset > 12;
+    if (canScrollCategoriesBackRef.current !== canGoBack) {
+      canScrollCategoriesBackRef.current = canGoBack;
+      setCanScrollCategoriesBack(canGoBack);
+    }
+  };
+  const scrollCategories = (direction: -1 | 1) => {
+    const nextOffset = Math.max(0, categoryScrollOffset.current + 190 * direction);
+    categoryScrollRef.current?.scrollTo({ x: nextOffset, animated: true });
+    updateCategoryScrollOffset(nextOffset);
+  };
   const goDetails = (book: Book) => { setSelected(book); setPrevious(screen); setScreen('Detalhes'); };
   const open = (s: Screen) => setScreen(s);
   const borrow = () => { if (!borrowed.includes(selected.title)) setBorrowed([...borrowed, selected.title]); };
@@ -41,7 +73,14 @@ export default function HomeScreen() {
     try {
       const { error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
       if (error) {
-        setFeedback(error.message === 'Invalid login credentials' ? 'E-mail ou senha incorretos.' : 'Não foi possível entrar. Tente novamente.');
+        const message = error.message.toLowerCase();
+        if (error.code === 'email_not_confirmed' || message.includes('email not confirmed')) {
+          setFeedback('Confirme seu e-mail pelo link enviado antes de entrar. Confira também a caixa de spam.');
+        } else if (error.code === 'invalid_credentials' || message.includes('invalid login credentials')) {
+          setFeedback('E-mail ou senha incorretos.');
+        } else {
+          setFeedback(`Não foi possível entrar (${error.code ?? 'erro'}): ${error.message}`);
+        }
         return;
       }
       setFeedback(''); setRegistered(false); setScreen('Início');
@@ -52,9 +91,39 @@ export default function HomeScreen() {
     }
   };
 
+  const recoverPassword = async () => {
+    if (!email.trim()) { setFeedback('Informe seu e-mail para receber o link de recuperação.'); return; }
+    setRecoverySent(false);
+    setIsSubmitting(true);
+    try {
+      const redirectTo = Linking.createURL('reset-password');
+      const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo });
+      if (error) {
+        const message = error.message.toLowerCase();
+        if (error.code === 'over_email_send_rate_limit' || message.includes('email rate limit') || message.includes('too many emails')) {
+          setFeedback('Limite de e-mails atingido. Aguarde antes de tentar novamente.');
+          return;
+        }
+        if (message.includes('redirect') && (message.includes('not allowed') || message.includes('allow list') || message.includes('allowlist'))) {
+          setFeedback(`O Supabase bloqueou o redirecionamento. Adicione esta URL em Authentication > URL Configuration > Redirect URLs: ${redirectTo}`);
+          return;
+        }
+        setFeedback(`Falha ao enviar o link (${error.code ?? 'erro'}): ${error.message}`);
+        return;
+      }
+      setRecoverySent(true);
+      setFeedback('Se este e-mail estiver cadastrado, você receberá um link para redefinir sua senha.');
+    } catch {
+      setFeedback('Não foi possível conectar. Verifique sua internet e tente novamente.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const register = async () => {
     if (!fullName.trim() || !email.trim() || !password || !confirmPassword) { setFeedback('Preencha todos os campos.'); return; }
     if (password.length < 8) { setFeedback('A senha precisa ter pelo menos 8 caracteres.'); return; }
+    if (!meetsPasswordRequirements(password)) { setFeedback('Use no mínimo 8 caracteres, letras, números e caractere especial.'); return; }
     if (password !== confirmPassword) { setFeedback('As senhas não coincidem.'); return; }
     setIsSubmitting(true);
     try {
@@ -66,14 +135,18 @@ export default function HomeScreen() {
         const message = error.message.toLowerCase();
         if (error.code === 'over_email_send_rate_limit' || message.includes('email rate limit exceeded')) {
           setFeedback('Limite de e-mails atingido. Aguarde antes de tentar novamente.');
+        } else if (error.code === 'email_address_not_authorized') {
+          setFeedback('O SMTP padrão do Supabase não envia para este endereço. Configure um SMTP próprio em Authentication > Emails > SMTP Settings.');
+        } else if (message.includes('sending confirmation email') || message.includes('confirmation email')) {
+          setFeedback(`O Supabase não conseguiu enviar o e-mail de confirmação (${error.code ?? 'erro'}): ${error.message}. Confira Authentication > Logs > Auth e as configurações de SMTP.`);
         } else if (message.includes('already registered') || message.includes('already exists')) {
           setFeedback('Este e-mail já possui cadastro. Tente entrar.');
         } else if (message.includes('database error saving new user')) {
           setFeedback('O Supabase não conseguiu criar o perfil. Confira se a migração SQL foi executada no painel.');
         } else if (message.includes('password')) {
           setFeedback(`Senha recusada pelo Supabase: ${error.message}`);
-        } else if (message.includes('email')) {
-          setFeedback(`Confira o e-mail: ${error.message}`);
+        } else if (message.includes('email_address_invalid') || message.includes('invalid email')) {
+          setFeedback('Confira se o endereço de e-mail foi digitado corretamente.');
         } else {
           setFeedback(`Erro do Supabase: ${error.message}`);
         }
@@ -106,10 +179,35 @@ export default function HomeScreen() {
       {session && screen === 'Início' && <>
         <View style={styles.greeting}><View><Text style={styles.eyebrow}>SUA BIBLIOTECA</Text><Text style={styles.heading}>Olá, {firstName}</Text><Text style={styles.subtitle}>O que vamos ler hoje?</Text></View></View>
         {renderSearch()}
-        <Section title="Categorias" action="Ver todas" onAction={() => open('Explorar')} />
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.categoryRow}>{categories.slice(1).map(c => <TouchableOpacity key={c} onPress={() => { setCategory(c); open('Explorar'); }} style={styles.category}><Text style={styles.categoryText}>{c}</Text></TouchableOpacity>)}</ScrollView>
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>Categorias</Text>
+          <View style={styles.categoryArrows}>
+            {canScrollCategoriesBack && <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Voltar categorias"
+              onPress={() => scrollCategories(-1)}
+              style={styles.categoryArrowButton}
+            ><Text style={styles.categoryArrow}>‹</Text></TouchableOpacity>}
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Próximas categorias"
+              onPress={() => scrollCategories(1)}
+              style={styles.categoryArrowButton}
+            ><Text style={styles.categoryArrow}>›</Text></TouchableOpacity>
+          </View>
+        </View>
+        <ScrollView
+          ref={categoryScrollRef}
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          onScroll={event => updateCategoryScrollOffset(event.nativeEvent.contentOffset.x)}
+          scrollEventThrottle={16}
+          contentContainerStyle={styles.categoryRow}
+        >
+          {categories.slice(1).map(c => <TouchableOpacity key={c} onPress={() => { setCategory(c); open('Explorar'); }} style={styles.category}><Text style={styles.categoryText}>{c}</Text></TouchableOpacity>)}
+        </ScrollView>
         <Section title="Destaques" action="Ver todos" onAction={() => open('Explorar')} />
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.featureRow}>{books.slice(0,4).map(b=><View key={b.title}>{renderBookCard({ book: b })}</View>)}</ScrollView>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.featureRow}>{books.filter(b => featuredBookTitles.includes(b.title)).map(b=><View key={b.title}>{renderBookCard({ book: b })}</View>)}</ScrollView>
       </>}
       {session && screen === 'Explorar' && <>{renderHeader({ title: "Explorar livros" })}<Text style={styles.subtitle}>Encontre uma história para chamar de sua.</Text>{renderSearch()}<ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>{categories.map(c=><TouchableOpacity key={c} onPress={()=>setCategory(c)} style={[styles.chip,category===c&&styles.chipActive]}><Text style={[styles.chipText,category===c&&styles.chipTextActive]}>{c}</Text></TouchableOpacity>)}</ScrollView><Text style={styles.resultCount}>{filtered.length} livros encontrados</Text>{filtered.map(b=><View key={b.title}>{renderBookCard({ book: b, horizontal: true })}</View>)}</>}
       {session && screen === 'Meus livros' && <>{renderHeader({ title: "Meus livros" })}<Text style={styles.subtitle}>Acompanhe suas leituras e descubra seu ritmo.</Text><View style={styles.segment}>{['Em andamento','Lido anteriormente'].map(t=><TouchableOpacity key={t} onPress={()=>setTab(t)} style={[styles.segmentItem,tab===t&&styles.segmentSelected]}><Text style={[styles.segmentText,tab===t&&styles.active]}>{t}</Text></TouchableOpacity>)}</View>{tab==='Em andamento' ? borrowed.map((title,i)=>{const b=books.find(x=>x.title===title)!;const progress=i===0?35:7;return <TouchableOpacity key={title} style={styles.readingRow} onPress={()=>goDetails(b)}><View style={[styles.miniCover,{backgroundColor:b.color}]}><Text style={styles.miniCoverText}>{b.cover}</Text></View><View style={styles.readingInfo}><Text style={styles.bookTitle}>{b.title}</Text><Text style={styles.muted}>Capítulo {i===0?'6 de 27':'1 de 15'}</Text><View style={styles.progressTrack}><View style={[styles.progressFill,{width:`${progress}%`}]}/></View></View><Text style={styles.progressNumber}>{progress}%</Text></TouchableOpacity>}) : <View style={styles.empty}><Text style={styles.emptyIcon}>OK</Text><Text style={styles.bookTitle}>Suas próximas histórias começam aqui</Text><Text style={styles.muted}>Os livros finalizados aparecerão nesta lista.</Text></View>}<View style={styles.stats}><Stat value={`${borrowed.length}`} label="Em leitura"/><Stat value="12" label="Finalizados"/><Stat value="5h 20m" label="Este mês"/></View></>}
@@ -118,18 +216,22 @@ export default function HomeScreen() {
         <View style={styles.authBrand}>
           <BrandSymbol />
           <Text style={styles.brand}>LivroFácil</Text>
-          <Text style={styles.subtitle}>{authMode === 'Entrar' ? 'Entre para continuar sua leitura' : 'Crie sua conta grátis'}</Text>
+          <Text style={styles.subtitle}>{authMode === 'Entrar' ? 'Entre para continuar sua leitura' : authMode === 'Cadastro' ? 'Crie sua conta grátis' : 'Informe seu e-mail para receber o link de recuperação'}</Text>
         </View>
         {registered && authMode === 'Entrar' && <Text style={styles.successMessage}>Cadastro criado. Confira seu e-mail para confirmar antes de entrar.</Text>}
         {authMode === 'Cadastro' && <Field placeholder="Nome completo" value={fullName} onChangeText={setFullName} />}
         <Field placeholder="E-mail" value={email} onChangeText={setEmail} keyboardType="email-address" />
-        <Field placeholder="Senha" value={password} onChangeText={setPassword} secureTextEntry allowVisibilityToggle />
+        {authMode !== 'Recuperar senha' && <Field placeholder="Senha" value={password} onChangeText={setPassword} secureTextEntry allowVisibilityToggle />}
         {authMode === 'Cadastro' && <PasswordStrength password={password} />}
-        {authMode === 'Cadastro' && <Field placeholder="Confirme sua senha" value={confirmPassword} onChangeText={setConfirmPassword} secureTextEntry allowVisibilityToggle />}
-        {feedback ? <Text style={styles.errorMessage}>{feedback}</Text> : null}
-        {renderButton({ title: isSubmitting ? (authMode === 'Entrar' ? 'Entrando...' : 'Cadastrando...') : (authMode === 'Entrar' ? 'Entrar' : 'Cadastrar-se'), onPress: authMode === 'Entrar' ? login : register, disabled: isSubmitting })}
-        <TouchableOpacity onPress={() => { setFeedback(''); setAuthMode(authMode === 'Entrar' ? 'Cadastro' : 'Entrar'); setRegistered(false); }}>
-          <Text style={styles.authSwitch}>{authMode === 'Entrar' ? 'Não tem uma conta? Cadastre-se' : 'Já tem uma conta? Voltar para o login'}</Text>
+        {authMode === 'Cadastro' && <Field placeholder="Confirme sua senha (deve ser igual)" value={confirmPassword} onChangeText={setConfirmPassword} secureTextEntry allowVisibilityToggle />}
+        {authMode === 'Cadastro' && confirmPassword.length > 0 && password !== confirmPassword && <Text style={styles.errorMessage}>As duas senhas precisam ser iguais.</Text>}
+        {feedback ? <Text style={recoverySent ? styles.successMessage : styles.errorMessage}>{feedback}</Text> : null}
+        {renderButton({ title: isSubmitting ? (authMode === 'Entrar' ? 'Entrando...' : authMode === 'Cadastro' ? 'Cadastrando...' : 'Enviando...') : (authMode === 'Entrar' ? 'Entrar' : authMode === 'Cadastro' ? 'Cadastrar-se' : 'Enviar link de recuperação'), onPress: authMode === 'Entrar' ? login : authMode === 'Cadastro' ? register : recoverPassword, disabled: isSubmitting })}
+        {authMode === 'Entrar' && <TouchableOpacity onPress={() => { setFeedback(''); setAuthMode('Recuperar senha'); }}>
+          <Text style={styles.authSwitch}>Esqueci minha senha</Text>
+        </TouchableOpacity>}
+        <TouchableOpacity onPress={() => { setFeedback(''); setRecoverySent(false); setAuthMode(authMode === 'Entrar' ? 'Cadastro' : 'Entrar'); setRegistered(false); }}>
+          <Text style={styles.authSwitch}>{authMode === 'Cadastro' || authMode === 'Recuperar senha' ? 'Voltar para o login' : 'Não tem uma conta? Cadastre-se'}</Text>
         </TouchableOpacity>
       </>}
       {session && screen === 'Perfil' && <>{renderHeader({ title: "Meu perfil" })}<View style={styles.profile}><View style={styles.avatar}><Text style={styles.avatarText}>A</Text></View><Text style={styles.detailTitle}>{session?.user.user_metadata?.full_name || "Leitora"}</Text><Text style={styles.muted}>{session?.user.email}</Text></View><View style={styles.stats}><Stat value={`${borrowed.length}`} label="Empréstimos"/><Stat value="5" label="Avaliações"/><Stat value="8" label="Favoritos"/></View>{[['','Meus livros'],['','Favoritos'],['','Histórico'],['','Configurações'],['','Ajuda e suporte']].map(([ic,l])=><TouchableOpacity key={l} style={styles.menuRow} onPress={()=>open(l==='Configurações'?'Configurações':l==='Meus livros'?'Meus livros':'Explorar')}><Text style={styles.menuText}>{l}</Text><Text style={styles.chevron}>›</Text></TouchableOpacity>)}{renderButton({ title: "Sair da conta", secondary: true, onPress: logout })}</>}
@@ -148,24 +250,11 @@ function PasswordStrength({ password }: { password: string }) {
       <Text style={[styles.strengthLabel, { color: strength.color }]}>
         {strength.label}
       </Text>
-      <Text style={styles.passwordHint}>Use 8 caracteres ou mais, com letras e números.</Text>
+      <Text style={styles.passwordHint}>Use no mínimo 8 caracteres, letras, números e caractere especial.</Text>
     </View>
   );
 }
 
-function getPasswordStrength(password: string) {
-  if (!password) return { label: 'Digite uma senha', progress: 0, color: '#DDE5E1' };
-  const checks = [
-    password.length >= 8,
-    /[a-z]/.test(password) && /[A-Z]/.test(password),
-    /\d/.test(password),
-    /[^A-Za-z0-9]/.test(password),
-  ];
-  const score = checks.filter(Boolean).length;
-  if (password.length < 8 || score <= 2) return { label: 'Senha fraca', progress: 30, color: '#C96F6F' };
-  if (score < 4) return { label: 'Senha média', progress: 65, color: '#D0A14B' };
-  return { label: 'Senha forte', progress: 100, color: '#62A995' };
-}
 function BrandSymbol() {
   return <View style={styles.brandSymbol}>
     <View style={[styles.brandPage, styles.brandPageLeft]} />
@@ -200,6 +289,9 @@ const styles = StyleSheet.create({
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, marginTop: 4 },
   sectionTitle: { fontSize: 16, fontWeight: '700', color: '#263C37', marginTop: 10, marginBottom: 8 },
   link: { fontSize: 11, color: '#439581', fontWeight: '600' },
+  categoryArrows: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  categoryArrowButton: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#EAF5F0', alignItems: 'center', justifyContent: 'center', marginBottom: 4 },
+  categoryArrow: { fontSize: 23, lineHeight: 26, color: '#398A78', fontWeight: '600' },
   categoryRow: { gap: 8, paddingBottom: 20 },
   category: { paddingVertical: 10, paddingHorizontal: 15, borderRadius: 18, borderWidth: 1, borderColor: '#E4ECE8', backgroundColor: '#FFFFFF' },
   categoryIcon: { fontSize: 22, color: '#429782', marginBottom: 5 },
