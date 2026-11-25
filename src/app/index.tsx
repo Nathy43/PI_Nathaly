@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { router } from 'expo-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { router, useFocusEffect } from 'expo-router';
 import { Image } from 'expo-image';
 import * as Linking from 'expo-linking';
-import { cancelAllScheduledNotificationsAsync, getPermissionsAsync, requestPermissionsAsync } from '@/lib/device-notifications';
+import { cancelAllScheduledNotificationsAsync } from '@/lib/device-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '@/lib/supabase';
 import { bookAdditions } from '@/constants/book-additions';
-import { borrowBook, listActiveBookLoans, type BookLoan } from '@/lib/book-loans';
+import { borrowBook, listActiveBookLoans, restartBookProgress, type BookLoan } from '@/lib/book-loans';
 import { getPasswordStrength, meetsPasswordRequirements } from '@/lib/password-rules';
 import { useAuth } from '@/providers/auth-provider';
 import { SafeAreaView, ScrollView, StatusBar, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View, Platform, type ScrollViewInstance } from 'react-native';
@@ -59,7 +59,7 @@ const faqItems = [
   { question: 'Como encontro um livro?', answer: 'Abra Explorar livros e use a busca ou selecione uma categoria para filtrar o catálogo.' },
   { question: 'Como acompanho minhas leituras?', answer: 'Abra um livro e toque em Emprestar livro. Depois acompanhe o andamento em Meus livros.' },
 ];
-type Screen = 'Início' | 'Meus livros' | 'Explorar' | 'Perfil' | 'Entrar' | 'Cadastro' | 'Detalhes' | 'Configurações' | 'Ajuda e suporte' | 'Favoritos' | 'Notificações' | 'Lembretes de leitura' | 'Privacidade' | 'Dados pessoais' | 'Seguranca da conta' | 'Politica de privacidade' | 'Excluir conta';
+type Screen = 'Início' | 'Meus livros' | 'Explorar' | 'Perfil' | 'Entrar' | 'Cadastro' | 'Detalhes' | 'Configurações' | 'Ajuda e suporte' | 'Favoritos' | 'Notificações' | 'Lembretes de leitura' | 'Privacidade' | 'Dados pessoais' | 'Seguranca da conta' | 'Politica de privacidade' | 'Excluir conta' | 'Acessibilidade';
 
 export default function HomeScreen() {
   const [screen, setScreen] = useState<Screen>('Início');
@@ -67,8 +67,8 @@ export default function HomeScreen() {
   const { session, loading: authLoading } = useAuth();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [darkMode, setDarkMode] = useState(false);
+  const [textScale, setTextScale] = useState(1);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
-  const [notificationMessage, setNotificationMessage] = useState('');
   const [selectedWidget, setSelectedWidget] = useState('none');
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [previous, setPrevious] = useState<Screen>('Entrar');
@@ -80,6 +80,17 @@ export default function HomeScreen() {
   const [borrowedError, setBorrowedError] = useState('');
   const [favorites, setFavorites] = useState<string[]>([]);
   const [tab, setTab] = useState('Em andamento');
+  const completedLoanIdsSeen = useRef<string[]>([]);
+  const readingLoans = borrowed.filter(loan => {
+    const progress = Number(loan.progress_percent);
+    return progress > 0 && progress < 100;
+  });
+  const currentReadingProgress = readingLoans.length
+    ? Math.round(readingLoans.reduce((total, loan) => total + Number(loan.progress_percent), 0) / readingLoans.length)
+    : 0;
+  const visibleLoans = tab === 'Em andamento'
+    ? borrowed.filter(loan => Number(loan.progress_percent) < 100)
+    : borrowed.filter(loan => Number(loan.progress_percent) >= 100);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -93,31 +104,40 @@ export default function HomeScreen() {
   const [newAccountPassword, setNewAccountPassword] = useState(''); const [confirmAccountPassword, setConfirmAccountPassword] = useState('');
   useEffect(() => {
     let mounted = true;
-    AsyncStorage.multiGet(['@livrofacil/dark-mode', '@livrofacil/notifications-enabled', '@livrofacil/reading-widget']).then(entries => {
+    AsyncStorage.multiGet(['@livrofacil/dark-mode', '@livrofacil/notifications-enabled', '@livrofacil/reading-widget', '@livrofacil/text-scale']).then(entries => {
       if (!mounted) return;
       const values = Object.fromEntries(entries);
       setDarkMode(values['@livrofacil/dark-mode'] === 'true');
       setNotificationsEnabled(values['@livrofacil/notifications-enabled'] === 'true');
+      const savedTextScale = Number(values['@livrofacil/text-scale']);
+      if (Number.isFinite(savedTextScale) && savedTextScale >= 0.8 && savedTextScale <= 1.4) setTextScale(savedTextScale);
       const widgetChoice = values['@livrofacil/reading-widget'];
       if (widgetChoice === 'none' || widgetOptions.some(option => option.id === widgetChoice)) setSelectedWidget(widgetChoice ?? 'none');
       setSettingsLoaded(true);
     }).catch(() => setSettingsLoaded(true));
     return () => { mounted = false; };
   }, []);
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     const userId = session?.user.id;
     if (!userId) return;
     let active = true;
     listActiveBookLoans(userId)
-      .then(loans => { if (active) { setBorrowed(loans); setBorrowedError(''); } })
+      .then(loans => {
+        if (!active) return;
+        const completedIds = loans.filter(loan => Number(loan.progress_percent) >= 100).map(loan => loan.id);
+        if (completedIds.some(id => !completedLoanIdsSeen.current.includes(id))) setTab('Lido anteriormente');
+        completedLoanIdsSeen.current = completedIds;
+        setBorrowed(loans);
+        setBorrowedError('');
+      })
       .catch(() => { if (active) setBorrowedError('N\u00e3o foi poss\u00edvel carregar seus empr\u00e9stimos.'); })
       .finally(() => { if (active) setBorrowedLoading(false); });
     return () => { active = false; };
-  }, [session?.user.id]);
+  }, [session?.user.id]));
   useEffect(() => {
     if (!settingsLoaded) return;
-    AsyncStorage.multiSet([['@livrofacil/dark-mode', String(darkMode)], ['@livrofacil/notifications-enabled', String(notificationsEnabled)], ['@livrofacil/reading-widget', selectedWidget]]).catch(() => {});
-  }, [darkMode, notificationsEnabled, selectedWidget, settingsLoaded]);
+    AsyncStorage.multiSet([['@livrofacil/dark-mode', String(darkMode)], ['@livrofacil/notifications-enabled', String(notificationsEnabled)], ['@livrofacil/reading-widget', selectedWidget], ['@livrofacil/text-scale', String(textScale)]]).catch(() => {});
+  }, [darkMode, notificationsEnabled, selectedWidget, settingsLoaded, textScale]);
   const categoryScrollRef = useRef<ScrollViewInstance | null>(null);
   const categoryScrollOffset = useRef(0);
   const canScrollCategoriesBackRef = useRef(false);
@@ -132,7 +152,7 @@ export default function HomeScreen() {
   const normalizeSearchText = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('pt-BR').trim();
   const searchResults = useMemo(() => { const normalizedQuery = normalizeSearchText(query); return books.filter(b => normalizeSearchText(`${b.title} ${b.author}`).includes(normalizedQuery)); }, [query]);
   const filtered = useMemo(() => searchResults.filter(b => category === 'Todos' || b.category === category), [category, searchResults]);
-  const appStyles = useMemo(() => darkMode ? darkStyles : styles, [darkMode]);
+  const appStyles = useMemo(() => scaleTextStyles(darkMode ? darkStyles : styles, textScale), [darkMode, textScale]);
   const updateCategoryScrollOffset = (offset: number) => {
     categoryScrollOffset.current = offset;
     const canGoBack = offset > 12;
@@ -170,34 +190,78 @@ export default function HomeScreen() {
   };
   const goDetails = (book: Book) => { setSelected(book); setPrevious(screen); setScreen('Detalhes'); };
   const open = (s: Screen) => setScreen(s);
+  const adjustTextScale = (amount: number) => setTextScale(current => Math.round(Math.max(0.8, Math.min(1.4, current + amount)) * 100) / 100);
+  const openMyBooks = () => { setTab('Em andamento'); open('Meus livros'); };
   const openLoanReader = (loan: BookLoan) => router.push({ pathname: '/reader/[bookId]', params: { bookId: loan.book_id } });
+  const selectedLoan = borrowed.find(loan => loan.book_title === selected.title);
+  const selectedLoanCompleted = Number(selectedLoan?.progress_percent ?? 0) >= 100;
+  const handleSelectedLoanAction = async () => {
+    if (!selectedLoan) return borrow();
+    if (!selectedLoanCompleted) return openLoanReader(selectedLoan);
+    if (!session?.user.id) return;
+    setIsSubmitting(true);
+    setBorrowedError('');
+    try {
+      const restartedLoan = await restartBookProgress(session.user.id, selectedLoan.id);
+      setBorrowed(current => current.map(loan => loan.id === restartedLoan.id ? restartedLoan : loan));
+      openLoanReader(restartedLoan);
+    } catch {
+      setBorrowedError('N\u00e3o foi poss\u00edvel reiniciar a leitura. Tente novamente.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
   const borrow = async () => {
     if (!session?.user.id) { setBorrowedError('Entre na sua conta para emprestar um livro.'); return; }
     setBorrowedError('');
     setIsSubmitting(true);
     try {
-      const loan = await borrowBook(session.user.id, selected.title);
+      const { data: { session: currentSession }, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError || !currentSession) {
+        setBorrowedError('Sua sessão expirou. Entre novamente para emprestar este livro.');
+        return;
+      }
+
+      let loan: BookLoan;
+      try {
+        loan = await borrowBook(currentSession.user.id, selected.title);
+      } catch (error) {
+        const issue = typeof error === 'object' && error !== null
+          ? error as { message?: unknown; code?: unknown }
+          : null;
+        const expired = issue?.code === 'PGRST303' || (typeof issue?.message === 'string' && /jwt expired/i.test(issue.message));
+        if (!expired) throw error;
+
+        const { data: { session: refreshedSession }, error: refreshError } = await supabase.auth.refreshSession();
+        if (refreshError || !refreshedSession) {
+          setBorrowedError('Sua sessão expirou. Entre novamente para emprestar este livro.');
+          return;
+        }
+        loan = await borrowBook(refreshedSession.user.id, selected.title);
+      }
       setBorrowed(current => current.some(item => item.id === loan.id) ? current : [loan, ...current]);
       openLoanReader(loan);
-    } catch {
-      setBorrowedError('N\u00e3o foi poss\u00edvel concluir o empr\u00e9stimo. Confira se a migra\u00e7\u00e3o book_loans j\u00e1 foi aplicada no Supabase.');
-    } finally { setIsSubmitting(false); }
+    } catch (error) {
+      const issue = typeof error === 'object' && error !== null
+        ? error as { message?: unknown; code?: unknown; details?: unknown; hint?: unknown }
+        : null;
+      const details = typeof issue?.message === 'string'
+        ? issue.message
+        : error instanceof Error ? error.message : JSON.stringify(error);
+      const code = typeof issue?.code === 'string' ? issue.code : '';
+      const hint = typeof issue?.hint === 'string' ? issue.hint : '';
+      if (code === 'PGRST205' || /book_loans|schema cache|does not exist/i.test(details)) {
+        setBorrowedError('A tabela book_loans não foi encontrada. Execute a migração SQL no Supabase.');
+      } else if (code === '42501' || /permission|row-level security|rls|policy/i.test(details)) {
+        setBorrowedError(`O Supabase bloqueou o empréstimo (${code || 'RLS'}): ${details}${hint ? ` Dica: ${hint}` : ''}`);
+      } else {
+        setBorrowedError(`Erro do Supabase${code ? ` (${code})` : ''}: ${details}${hint ? ` Dica: ${hint}` : ''}`);
+      }    } finally { setIsSubmitting(false); }
   };
   const toggleFavorite = () => setFavorites(current => current.includes(selected.title) ? current.filter(title => title !== selected.title) : [...current, selected.title]);
-  const setNotificationsPreference = async (enabled: boolean) => {
-    setNotificationMessage('');
-    if (!enabled) {
-      setNotificationsEnabled(false);
-      if (Platform.OS !== 'web') await cancelAllScheduledNotificationsAsync().catch(() => {});
-      return;
-    }
-    if (Platform.OS === 'web') { setNotificationMessage('Ative as notificações pelo app instalado no celular.'); return; }
-    try {
-      const currentPermission = await getPermissionsAsync();
-      const permission = currentPermission.granted ? currentPermission : await requestPermissionsAsync();
-      if (permission.granted) setNotificationsEnabled(true);
-      else setNotificationMessage('Permita as notificações nas configurações do celular para ativá-las.');
-    } catch { setNotificationMessage('Não foi possível ativar as notificações neste dispositivo.'); }
+  const setNotificationsPreference = (enabled: boolean) => {
+    setNotificationsEnabled(enabled);
+    if (!enabled && Platform.OS !== 'web') void cancelAllScheduledNotificationsAsync().catch(() => {});
   };
   const updateReadingWidget = (widgetId: string) => {
     setSelectedWidget(widgetId);
@@ -349,7 +413,7 @@ export default function HomeScreen() {
   const submitSearch = () => { if (screen === 'Início') setCategory('Todos'); setScreen('Explorar'); };
   const renderSearch = () => <View style={appStyles.search}><TouchableOpacity accessibilityRole="button" accessibilityLabel="Buscar livros" onPress={submitSearch}><Text style={appStyles.searchIcon}>{String.fromCharCode(8981)}</Text></TouchableOpacity><TextInput value={query} onChangeText={setQuery} onSubmitEditing={submitSearch} returnKeyType="search" placeholder="Buscar livros..." placeholderTextColor="#91A5A0" style={appStyles.searchInput} /></View>;
   const renderBookCard = ({ book, horizontal = false }: { book: Book; horizontal?: boolean }) => <TouchableOpacity style={[appStyles.bookCard, horizontal && appStyles.bookHorizontal]} onPress={() => goDetails(book)}><View style={[appStyles.cover, horizontal && appStyles.coverHorizontal, { backgroundColor: book.color }]}>{book.coverImage ? <Image source={book.coverImage} style={StyleSheet.absoluteFill} contentFit="cover" accessibilityLabel={"Capa de " + book.title} /> : <Text style={appStyles.bookInitial}>{book.cover}</Text>}</View><View style={[appStyles.bookInfo, horizontal && appStyles.bookInfoHorizontal]}><Text numberOfLines={2} ellipsizeMode="tail" style={appStyles.bookTitle}>{book.title}</Text><Text numberOfLines={1} ellipsizeMode="tail" style={appStyles.muted}>{book.author}</Text><Text style={appStyles.rating}>{String.fromCharCode(9733).repeat(Math.round(getBookRating(book)))}{String.fromCharCode(9734).repeat(5 - Math.round(getBookRating(book)))} <Text style={appStyles.muted}>{getBookRating(book).toFixed(1)}{isBookRatingEstimated(book) ? "*" : ""}</Text></Text></View></TouchableOpacity>;
-  const renderBottom = () => <View style={appStyles.bottom}>{[{ label: 'Início', icon: '⌂' }, { label: 'Meus livros', icon: '' }, { label: 'Explorar', icon: '⌕' }, { label: 'Perfil', icon: '' }].map(({ label, icon }) => <TouchableOpacity key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: screen === label }} onPress={() => open(label as Screen)} style={[appStyles.navItem, screen === label && appStyles.navItemActive]}><View style={appStyles.navIconSlot}>{label === 'Meus livros' ? <View style={appStyles.openBookIcon}><View style={[appStyles.openBookPage, appStyles.openBookPageLeft, screen === label && appStyles.openBookPageActive]} /><View style={[appStyles.openBookPage, appStyles.openBookPageRight, screen === label && appStyles.openBookPageActive]} /></View> : label === 'Perfil' ? <View style={appStyles.profileNavIcon}><View style={[appStyles.profileNavHead, screen === label && appStyles.profileNavIconActive]} /><View style={[appStyles.profileNavBody, screen === label && appStyles.profileNavIconActive]} /></View> : <Text style={[appStyles.navIcon, screen === label && appStyles.navIconActive]}>{icon}</Text>}</View><Text style={[appStyles.navLabel, screen === label && appStyles.navLabelActive]}>{label}</Text></TouchableOpacity>)}</View>;
+  const renderBottom = () => <View style={appStyles.bottom}>{[{ label: 'Início', icon: '⌂' }, { label: 'Meus livros', icon: '' }, { label: 'Explorar', icon: '⌕' }, { label: 'Perfil', icon: '' }].map(({ label, icon }) => <TouchableOpacity key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: screen === label }} onPress={() => label === 'Meus livros' ? openMyBooks() : open(label as Screen)} style={[appStyles.navItem, screen === label && appStyles.navItemActive]}><View style={appStyles.navIconSlot}>{label === 'Meus livros' ? <View style={appStyles.openBookIcon}><View style={[appStyles.openBookPage, appStyles.openBookPageLeft, screen === label && appStyles.openBookPageActive]} /><View style={[appStyles.openBookPage, appStyles.openBookPageRight, screen === label && appStyles.openBookPageActive]} /></View> : label === 'Perfil' ? <View style={appStyles.profileNavIcon}><View style={[appStyles.profileNavHead, screen === label && appStyles.profileNavIconActive]} /><View style={[appStyles.profileNavBody, screen === label && appStyles.profileNavIconActive]} /></View> : <Text style={[appStyles.navIcon, screen === label && appStyles.navIconActive]}>{icon}</Text>}</View><Text style={[appStyles.navLabel, screen === label && appStyles.navLabelActive]}>{label}</Text></TouchableOpacity>)}</View>;
   const renderButton = ({ title, onPress, secondary = false, disabled = false }: { title: string; onPress: () => void; secondary?: boolean; disabled?: boolean }) => <TouchableOpacity disabled={disabled} onPress={onPress} style={[appStyles.button, secondary && appStyles.buttonSecondary, disabled && appStyles.buttonDisabled]}><Text style={[appStyles.buttonText, secondary && appStyles.buttonTextSecondary]}>{title}</Text></TouchableOpacity>;
 
   if (authLoading) return <SafeAreaView style={appStyles.safe}><StatusBar barStyle={darkMode ? "light-content" : "dark-content"} /></SafeAreaView>;
@@ -359,7 +423,16 @@ export default function HomeScreen() {
   return <SafeAreaView style={appStyles.safe}><StatusBar barStyle={darkMode ? "light-content" : "dark-content"} />
     <ScrollView contentContainerStyle={appStyles.content} showsVerticalScrollIndicator={screen === 'Explorar'} persistentScrollbar={screen === 'Explorar'}>
       {session && screen === 'Início' && <>
-        <View style={appStyles.greeting}><View><Text style={appStyles.eyebrow}>SUA BIBLIOTECA</Text><Text style={appStyles.heading}>Olá, {firstName}</Text><Text style={appStyles.subtitle}>O que vamos ler hoje?</Text></View></View>
+        <View style={appStyles.homeBrand}>
+          <View style={appStyles.homeBrandSymbol}>
+            <View style={[appStyles.homeBrandPage, appStyles.homeBrandPageLeft]} />
+            <View style={[appStyles.homeBrandPage, appStyles.homeBrandPageRight]} />
+            <View style={appStyles.homeBrandSpine} />
+            <View style={appStyles.homeBrandLeaf} />
+          </View>
+          <Text style={appStyles.homeBrandText}>{'LivroF\u00e1cil'}</Text>
+        </View>
+        <View style={[appStyles.greeting, appStyles.homeGreeting]}><View><Text style={appStyles.eyebrow}>SUA BIBLIOTECA</Text><Text style={appStyles.heading}>Olá, {firstName}</Text><Text style={appStyles.subtitle}>O que vamos ler hoje?</Text></View></View>
         {renderSearch()}
         {query.trim().length > 0 && <>
           <Text style={appStyles.resultCount}>{searchResults.length} {searchResults.length === 1 ? 'livro encontrado' : 'livros encontrados'}</Text>
@@ -423,8 +496,8 @@ export default function HomeScreen() {
         </>}
       </>}
       {session && screen === 'Explorar' && <>{<View style={[appStyles.header, appStyles.exploreHeader]}><Text style={appStyles.heading}>Explorar livros</Text></View>}<Text style={appStyles.subtitle}>Encontre uma história para chamar de sua.</Text>{renderSearch()}<View style={appStyles.exploreFilterContainer}>{canScrollExploreCategoriesBack && <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar categorias" onPress={() => scrollExploreCategories(-1)} style={appStyles.categoryArrowButton}><Text style={appStyles.categoryArrow}>‹</Text></TouchableOpacity>}<ScrollView ref={exploreCategoryScrollRef} horizontal showsHorizontalScrollIndicator={false} onScroll={event => updateExploreCategoryScrollOffset(event.nativeEvent.contentOffset.x)} scrollEventThrottle={16} contentContainerStyle={appStyles.filterRow}>{categories.map(c=><TouchableOpacity key={c} onPress={()=>setCategory(c)} style={[appStyles.chip,category===c&&appStyles.chipActive]}><Text style={[appStyles.chipText,category===c&&appStyles.chipTextActive]}>{c}</Text></TouchableOpacity>)}</ScrollView><TouchableOpacity accessibilityRole="button" accessibilityLabel="Próximas categorias" onPress={() => scrollExploreCategories(1)} style={appStyles.categoryArrowButton}><Text style={appStyles.categoryArrow}>›</Text></TouchableOpacity></View><Text style={appStyles.resultCount}>{filtered.length} livros encontrados</Text>{filtered.map(b=><View key={b.title}>{renderBookCard({ book: b, horizontal: true })}</View>)}</>}
-      {session && screen === 'Meus livros' && <><View style={appStyles.myBooksHeader}><Text style={appStyles.myBooksEyebrow}>SUA BIBLIOTECA</Text><Text style={[appStyles.heading, appStyles.myBooksTitle]}>Meus livros</Text></View><Text style={[appStyles.subtitle, appStyles.myBooksSubtitle]}>Acompanhe suas leituras e descubra seu ritmo.</Text><View style={appStyles.segment}>{['Em andamento','Lido anteriormente'].map(t=><TouchableOpacity key={t} onPress={()=>setTab(t)} style={[appStyles.segmentItem,tab===t&&appStyles.segmentSelected]}><Text style={[appStyles.segmentText,tab===t&&appStyles.active]}>{t}</Text></TouchableOpacity>)}</View>{borrowedError ? <Text style={appStyles.errorMessage}>{borrowedError}</Text> : null}{borrowedLoading ? <Text style={appStyles.muted}>Carregando seus empr\u00e9stimos...</Text> : tab==='Em andamento' ? borrowed.map((loan,i)=>{const b=books.find(x=>x.title===loan.book_title);if(!b)return null;const progress=Math.max(0,Math.min(100,Number(loan.progress_percent)||0));return <TouchableOpacity key={loan.id} style={appStyles.readingRow} onPress={()=>openLoanReader(loan)}><View style={[appStyles.miniCover,{backgroundColor:b.color}]}>{b.coverImage ? <Image source={b.coverImage} style={StyleSheet.absoluteFill} contentFit="cover" accessibilityLabel={"Capa de " + b.title} /> : <Text style={[appStyles.bookInitial, appStyles.miniCoverInitial]}>{b.cover}</Text>}</View><View style={appStyles.readingInfo}><Text numberOfLines={2} style={appStyles.bookTitle}>{b.title}</Text><Text style={appStyles.muted}>{progress>0?'Continuar lendo - p\u00e1gina '+loan.current_page+' de '+loan.total_pages:'Come\u00e7ar leitura'}</Text><View style={appStyles.progressTrack}><View style={[appStyles.progressFill,{width:progress+'%',backgroundColor:progressColors[i % progressColors.length]}]}/></View></View><Text style={appStyles.progressNumber}>{Math.round(progress)}%</Text></TouchableOpacity>}) : <View style={appStyles.empty}><Text style={appStyles.emptyIcon}>OK</Text><Text style={appStyles.bookTitle}>Seu hist\u00f3rico de leitura</Text><Text style={appStyles.muted}>Os livros devolvidos aparecer\u00e3o aqui.</Text></View>}{!borrowedLoading&&tab==='Em andamento'&&borrowed.length===0&&!borrowedError?<View style={appStyles.empty}><Text style={appStyles.bookTitle}>Voc\u00ea ainda n\u00e3o tem livros emprestados.</Text><Text style={appStyles.muted}>Explore o cat\u00e1logo e escolha sua pr\u00f3xima leitura.</Text></View>:null}<View style={appStyles.stats}><Stat styles={appStyles} value={String(borrowed.length)} label="Emprestados"/><Stat styles={appStyles} value={String(borrowed.filter(loan=>Number(loan.progress_percent)>=100).length)} label="Conclu\u00eddos"/><Stat styles={appStyles} value={String(Math.round(borrowed.reduce((total,loan)=>total+Number(loan.progress_percent||0),0)))+'%'} label="Progresso"/></View></>}
-      {session && screen === 'Detalhes' && <><TouchableOpacity onPress={()=>open(previous)}><Text style={appStyles.back}>‹ <Text style={appStyles.muted}>Voltar</Text></Text></TouchableOpacity><View style={appStyles.detailHero}><View style={[appStyles.detailCover,{backgroundColor:selected.color}]}>{selected.coverImage ? <Image source={selected.coverImage} style={StyleSheet.absoluteFill} contentFit="contain" accessibilityLabel={"Capa de " + selected.title} /> : <Text style={[appStyles.bookInitial, appStyles.detailCoverInitial]}>{selected.cover}</Text>}</View></View><View style={appStyles.detailTitleRow}><Text style={appStyles.detailTitle}>{selected.title}</Text><TouchableOpacity accessibilityRole="button" accessibilityLabel={favorites.includes(selected.title) ? "Remover dos favoritos" : "Adicionar aos favoritos"} accessibilityState={{ selected: favorites.includes(selected.title) }} onPress={toggleFavorite} style={appStyles.favoriteToggle}><Text style={[appStyles.favoriteHeart, favorites.includes(selected.title) && appStyles.favoriteHeartActive]}>{favorites.includes(selected.title) ? "♥" : "♡"}</Text></TouchableOpacity></View><Text style={appStyles.subtitle}>{selected.author}</Text><Text style={appStyles.rating}>{String.fromCharCode(9733).repeat(Math.round(getBookRating(selected)))}{String.fromCharCode(9734).repeat(5 - Math.round(getBookRating(selected)))} <Text style={appStyles.muted}>{getBookRating(selected).toFixed(1)}{isBookRatingEstimated(selected) ? "*" : ""}</Text></Text>{isBookRatingEstimated(selected) && <Text style={appStyles.muted}>* estimativa, nao media confirmada</Text>}<Text style={appStyles.sectionTitle}>Sobre o livro</Text><Text style={appStyles.body}>{selected.description}</Text><View style={appStyles.bookMeta}><Text style={appStyles.metaText}>Páginas: {selected.pages}</Text><Text style={appStyles.metaText}>Leitura: 5h</Text></View>{renderButton({ title: borrowed.some(loan => loan.book_title === selected.title) ? 'Livro já emprestado' : 'Emprestar livro', onPress: borrow, disabled: isSubmitting })}{borrowedError ? <Text style={appStyles.errorMessage}>{borrowedError}</Text> : null}<Text style={appStyles.sectionTitle}>Sobre o autor</Text><Text style={appStyles.body}>{selected.author} é um autor reconhecido por suas obras marcantes e histórias que atravessam gerações.</Text></>}
+      {session && screen === 'Meus livros' && <><View style={appStyles.myBooksHeader}><Text style={appStyles.myBooksEyebrow}>SUA BIBLIOTECA</Text><Text style={[appStyles.heading, appStyles.myBooksTitle]}>Meus livros</Text></View><Text style={[appStyles.subtitle, appStyles.myBooksSubtitle]}>Acompanhe suas leituras e descubra seu ritmo.</Text><View style={appStyles.segment}>{['Em andamento','Lido anteriormente'].map(t=><TouchableOpacity key={t} onPress={()=>setTab(t)} style={[appStyles.segmentItem,tab===t&&appStyles.segmentSelected]}><Text style={[appStyles.segmentText,tab===t&&appStyles.active]}>{t}</Text></TouchableOpacity>)}</View>{borrowedError ? <Text style={appStyles.errorMessage}>{borrowedError}</Text> : null}{borrowedLoading ? <Text style={appStyles.muted}>Carregando seus empr\u00e9stimos...</Text> : visibleLoans.length > 0 ? visibleLoans.map((loan,i)=>{const b=books.find(x=>x.title===loan.book_title);if(!b)return null;const progress=Math.max(0,Math.min(100,Number(loan.progress_percent)||0));return <TouchableOpacity key={loan.id} style={appStyles.readingRow} onPress={()=>openLoanReader(loan)}><View style={[appStyles.miniCover,{backgroundColor:b.color}]}>{b.coverImage ? <Image source={b.coverImage} style={StyleSheet.absoluteFill} contentFit="cover" accessibilityLabel={"Capa de " + b.title} /> : <Text style={[appStyles.bookInitial, appStyles.miniCoverInitial]}>{b.cover}</Text>}</View><View style={appStyles.readingInfo}><Text numberOfLines={2} style={appStyles.bookTitle}>{b.title}</Text><Text style={appStyles.muted}>{progress>=100?'Leitura concluída':progress>0?'Continuar lendo - página '+loan.current_page+' de '+loan.total_pages:'Começar leitura'}</Text><View style={appStyles.progressTrack}><View style={[appStyles.progressFill,{width:progress+'%',backgroundColor:progressColors[i % progressColors.length]}]}/></View></View><Text style={appStyles.progressNumber}>{Math.round(progress)}%</Text></TouchableOpacity>}) : <View style={appStyles.empty}><Text style={appStyles.emptyIcon}>{tab==='Em andamento'?'?':'?'}</Text><Text style={appStyles.bookTitle}>{tab==='Em andamento'?'Nenhuma leitura em andamento':'Nenhum livro conclu?do ainda'}</Text><Text style={appStyles.muted}>{tab==='Em andamento'?'Explore o cat?logo e comece uma leitura.':'Quando um livro chegar a 100%, ele aparecer? aqui.'}</Text></View>}<View style={appStyles.stats}><Stat styles={appStyles} value={String(borrowed.length)} label="Emprestados"/><Stat styles={appStyles} value={String(borrowed.filter(loan=>Number(loan.progress_percent)>=100).length)} label={'Conclu\u00eddos'}/><Stat styles={appStyles} value={String(currentReadingProgress)+'%'} label="Progresso atual"/></View></>}
+      {session && screen === 'Detalhes' && <><TouchableOpacity onPress={()=>open(previous)}><Text style={appStyles.back}>‹ <Text style={appStyles.muted}>Voltar</Text></Text></TouchableOpacity><View style={appStyles.detailHero}><View style={[appStyles.detailCover,{backgroundColor:selected.color}]}>{selected.coverImage ? <Image source={selected.coverImage} style={StyleSheet.absoluteFill} contentFit="contain" accessibilityLabel={"Capa de " + selected.title} /> : <Text style={[appStyles.bookInitial, appStyles.detailCoverInitial]}>{selected.cover}</Text>}</View></View><View style={appStyles.detailTitleRow}><Text style={appStyles.detailTitle}>{selected.title}</Text><TouchableOpacity accessibilityRole="button" accessibilityLabel={favorites.includes(selected.title) ? "Remover dos favoritos" : "Adicionar aos favoritos"} accessibilityState={{ selected: favorites.includes(selected.title) }} onPress={toggleFavorite} style={appStyles.favoriteToggle}><Text style={[appStyles.favoriteHeart, favorites.includes(selected.title) && appStyles.favoriteHeartActive]}>{favorites.includes(selected.title) ? "♥" : "♡"}</Text></TouchableOpacity></View><Text style={appStyles.subtitle}>{selected.author}</Text><Text style={appStyles.rating}>{String.fromCharCode(9733).repeat(Math.round(getBookRating(selected)))}{String.fromCharCode(9734).repeat(5 - Math.round(getBookRating(selected)))} <Text style={appStyles.muted}>{getBookRating(selected).toFixed(1)}{isBookRatingEstimated(selected) ? "*" : ""}</Text></Text>{isBookRatingEstimated(selected) && <Text style={appStyles.muted}>* estimativa, nao media confirmada</Text>}<Text style={appStyles.sectionTitle}>Sobre o livro</Text><Text style={appStyles.body}>{selected.description}</Text><View style={appStyles.bookMeta}><Text style={appStyles.metaText}>Páginas: {selected.pages}</Text><Text style={appStyles.metaText}>Leitura: 5h</Text></View>{selectedLoanCompleted && <Text style={[appStyles.muted, { marginTop: 12, fontWeight: '700' }]}>Concluído</Text>}{renderButton({ title: selectedLoan ? selectedLoanCompleted ? 'Ler novamente' : 'Continuar lendo' : 'Emprestar livro', onPress: handleSelectedLoanAction, disabled: isSubmitting })}{borrowedError ? <Text style={appStyles.errorMessage}>{borrowedError}</Text> : null}<Text style={appStyles.sectionTitle}>Sobre o autor</Text><Text style={appStyles.body}>{selected.author} é um autor reconhecido por suas obras marcantes e histórias que atravessam gerações.</Text></>}
       {!session && <>
         <View style={appStyles.authBrand}>
           <BrandSymbol styles={appStyles} />
@@ -447,7 +520,7 @@ export default function HomeScreen() {
           <Text style={appStyles.authSwitch}>{authMode === 'Cadastro' || authMode === 'Recuperar senha' ? 'Voltar para o login' : 'Não tem uma conta? Cadastre-se'}</Text>
         </TouchableOpacity>
       </>}
-      {session && screen === 'Perfil' && <><View style={appStyles.profile}><View style={appStyles.avatar}><Text style={appStyles.avatarText}>{profileInitial}</Text></View><Text style={appStyles.detailTitle}>{profileName}</Text><Text style={appStyles.muted}>{session?.user.email}</Text></View><View style={appStyles.stats}><Stat styles={appStyles} value={`${borrowed.length}`} label="Empréstimos"/><Stat styles={appStyles} value="5" label="Avaliações"/><Stat styles={appStyles} value={`${favorites.length}`} label="Favoritos"/></View>{[['','Meus livros'],['','Favoritos'],['','Histórico'],['','Configurações'],['','Ajuda e suporte']].map(([ic,l])=><TouchableOpacity key={l} style={appStyles.menuRow} onPress={()=>{const target=l.normalize('NFD').replace(/[\u0300-\u036f]/g,'');if(target==='Historico'){setTab('Lido anteriormente');open('Meus livros')}else if(target==='Configuracoes')open('Configura\u00e7\u00f5es');else if(target==='Ajuda e suporte')open('Ajuda e suporte');else if(target==='Favoritos')open('Favoritos');else if(target==='Meus livros')open('Meus livros');else open('Explorar')}}><Text style={appStyles.menuText}>{l}</Text><Text style={appStyles.chevron}>›</Text></TouchableOpacity>)}{renderButton({ title: "Sair da conta", secondary: true, onPress: logout })}</>}
+      {session && screen === 'Perfil' && <><View style={appStyles.profile}><View style={appStyles.avatar}><Text style={appStyles.avatarText}>{profileInitial}</Text></View><Text style={appStyles.detailTitle}>{profileName}</Text><Text style={appStyles.muted}>{session?.user.email}</Text></View><View style={appStyles.stats}><Stat styles={appStyles} value={`${borrowed.length}`} label="Empréstimos"/><Stat styles={appStyles} value="5" label="Avaliações"/><Stat styles={appStyles} value={`${favorites.length}`} label="Favoritos"/></View>{[['','Meus livros'],['','Favoritos'],['','Histórico'],['','Configurações'],['','Ajuda e suporte']].map(([ic,l])=><TouchableOpacity key={l} style={appStyles.menuRow} onPress={()=>{const target=l.normalize('NFD').replace(/[\u0300-\u036f]/g,'');if(target==='Historico'){setTab('Lido anteriormente');open('Meus livros')}else if(target==='Configuracoes')open('Configura\u00e7\u00f5es');else if(target==='Ajuda e suporte')open('Ajuda e suporte');else if(target==='Favoritos')open('Favoritos');else if(target==='Meus livros')openMyBooks();else open('Explorar')}}><Text style={appStyles.menuText}>{l}</Text><Text style={appStyles.chevron}>›</Text></TouchableOpacity>)}{renderButton({ title: "Sair da conta", secondary: true, onPress: logout })}</>}
       {session && screen === 'Favoritos' && <>
         <TouchableOpacity onPress={() => open('Perfil')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>Perfil</Text></Text></TouchableOpacity>
         <Text style={appStyles.heading}>Favoritos</Text>
@@ -478,8 +551,23 @@ export default function HomeScreen() {
           <TouchableOpacity style={appStyles.settingRow} onPress={() => open('Notificações')}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Notificações</Text><Text style={appStyles.muted}>Ative ou desative os avisos do app.</Text></View><Text style={appStyles.chevron}>›</Text></TouchableOpacity>
           <TouchableOpacity style={appStyles.settingRow} onPress={() => open('Lembretes de leitura')}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Lembretes de leitura</Text><Text style={appStyles.muted}>Escolha um widget para sua tela inicial.</Text></View><Text style={appStyles.chevron}>›</Text></TouchableOpacity>
           <TouchableOpacity style={appStyles.settingRow} onPress={() => { setPrivacyNotice(''); open('Privacidade'); }}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Privacidade</Text><Text style={appStyles.muted}>Gerencie seus dados pessoais.</Text></View><Text style={appStyles.chevron}>{'\u203a'}</Text></TouchableOpacity>
-          <View style={appStyles.settingRow}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Acessibilidade</Text><Text style={appStyles.muted}>Ajuste o tamanho do texto.</Text></View><Text style={appStyles.chevron}>›</Text></View>
+          <TouchableOpacity style={appStyles.settingRow} onPress={() => open('Acessibilidade')}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Acessibilidade</Text><Text style={appStyles.muted}>Ajuste o tamanho do texto.</Text></View><Text style={appStyles.chevron}>›</Text></TouchableOpacity>
         </View>
+      </>}
+      {session && screen === 'Acessibilidade' && <>
+        <TouchableOpacity onPress={() => open('Configura\u00e7\u00f5es')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>{'Configura\u00e7\u00f5es'}</Text></Text></TouchableOpacity>
+        <Text style={appStyles.heading}>Acessibilidade</Text>
+        <Text style={appStyles.subtitle}>Ajuste o tamanho do texto para facilitar a leitura.</Text>
+        <View style={[appStyles.settingsGroup, { padding: 16 }]}>
+          <View style={appStyles.accessibilityControls}>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Diminuir tamanho do texto" accessibilityState={{ disabled: textScale <= 0.8 }} disabled={textScale <= 0.8} onPress={() => adjustTextScale(-0.1)} style={[appStyles.accessibilityButton, textScale <= 0.8 && appStyles.buttonDisabled]}><Text style={appStyles.accessibilityButtonText}>A-</Text></TouchableOpacity>
+            <View style={appStyles.accessibilityValue}><Text style={appStyles.bookTitle}>Tamanho do texto</Text><Text style={appStyles.muted}>{Math.round(textScale * 100)}%</Text></View>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Aumentar tamanho do texto" accessibilityState={{ disabled: textScale >= 1.4 }} disabled={textScale >= 1.4} onPress={() => adjustTextScale(0.1)} style={[appStyles.accessibilityButton, textScale >= 1.4 && appStyles.buttonDisabled]}><Text style={appStyles.accessibilityButtonText}>A+</Text></TouchableOpacity>
+          </View>
+          <TouchableOpacity accessibilityRole="button" onPress={() => setTextScale(1)} style={appStyles.accessibilityReset}><Text style={appStyles.muted}>{'Restaurar tamanho padr\u00e3o'}</Text></TouchableOpacity>
+        </View>
+        <Text style={appStyles.sectionTitle}>{'Pr\u00e9via'}</Text>
+        <View style={appStyles.policySection}><Text style={appStyles.body}>{'Este \u00e9 um exemplo de como o texto do aplicativo ficar\u00e1.'}</Text></View>
       </>}
       {session && screen === 'Privacidade' && <>
         <TouchableOpacity onPress={() => open('Configura\u00e7\u00f5es')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>{'Configura\u00e7\u00f5es'}</Text></Text></TouchableOpacity>
@@ -509,11 +597,9 @@ export default function HomeScreen() {
         <TouchableOpacity onPress={() => open('Privacidade')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>Privacidade</Text></Text></TouchableOpacity><Text style={appStyles.heading}>{'Excluir minha conta'}</Text><Text style={appStyles.subtitle}>{'Solicite a exclus\u00e3o da conta e dos dados associados.'}</Text><View style={appStyles.deleteNotice}><Text style={appStyles.dangerTitle}>Como funciona</Text><Text style={appStyles.body}>Seu pedido sera enviado ao suporte para processamento. A exclusao sera feita apos verificacao da solicitacao.</Text></View>{renderButton({ title: 'Solicitar exclusao por e-mail', onPress: requestAccountDeletion, secondary: true })}<Text style={appStyles.muted}>Abriremos um e-mail para {supportEmail} com o endereco da sua conta preenchido.</Text>{privacyNotice ? <Text style={appStyles.errorMessage}>{privacyNotice}</Text> : null}
       </>}
       {session && screen === 'Notificações' && <>
-        <TouchableOpacity onPress={() => open('Configurações')}><Text style={appStyles.back}>‹ <Text style={appStyles.muted}>Configurações</Text></Text></TouchableOpacity>
-        <Text style={appStyles.heading}>Notificações</Text>
-        <Text style={appStyles.subtitle}>Escolha se o LivroFácil pode enviar avisos neste dispositivo.</Text>
-        <View style={appStyles.settingsGroup}><View style={appStyles.preferenceRow}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Permitir notificações</Text><Text style={appStyles.muted}>Você pode alterar essa escolha depois.</Text></View><Switch value={notificationsEnabled} onValueChange={setNotificationsPreference} trackColor={{ false: '#D8E2DD', true: '#68B79F' }} thumbColor="#FFFFFF" accessibilityLabel="Ativar ou desativar notificações" /></View></View>
-        {notificationMessage ? <Text style={appStyles.muted}>{notificationMessage}</Text> : null}
+        <TouchableOpacity onPress={() => open('Configurações')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>{'Configura\u00e7\u00f5es'}</Text></Text></TouchableOpacity>
+        <Text style={appStyles.heading}>{'Notifica\u00e7\u00f5es'}</Text>
+        <View style={appStyles.settingsGroup}><View style={appStyles.preferenceRow}><Text style={appStyles.bookTitle}>{'Permitir notifica\u00e7\u00f5es'}</Text><Switch value={notificationsEnabled} onValueChange={setNotificationsPreference} trackColor={{ false: '#D8E2DD', true: '#68B79F' }} thumbColor="#FFFFFF" accessibilityLabel="Ativar ou desativar notifica\u00e7\u00f5es" /></View></View>
       </>}
       {session && screen === 'Lembretes de leitura' && <>
         <TouchableOpacity onPress={() => open('Configurações')}><Text style={appStyles.back}>‹ <Text style={appStyles.muted}>Configurações</Text></Text></TouchableOpacity>
@@ -563,9 +649,10 @@ function BrandSymbol({ styles }: { styles: StyleSet }) {
 function Stat({value,label,styles}:{value:string;label:string;styles:StyleSet}){return <View style={styles.stat}><Text style={styles.statValue}>{value}</Text><Text style={styles.statLabel}>{label}</Text></View>}
 function Field({ placeholder, value, onChangeText, styles, secureTextEntry = false, allowVisibilityToggle = false, keyboardType = 'default' }: { placeholder: string; value: string; onChangeText: (value: string) => void; styles: StyleSet; secureTextEntry?: boolean; allowVisibilityToggle?: boolean; keyboardType?: 'default' | 'email-address' }) {
   const [visible, setVisible] = useState(false);
+  const fieldBackground = (StyleSheet.flatten(styles.field as never) as { backgroundColor?: string } | undefined)?.backgroundColor;
   return (
     <View style={styles.fieldContainer}>
-      <TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={styles === darkStyles ? '#91A39B' : '#91A5A0'} secureTextEntry={secureTextEntry && !visible} keyboardType={keyboardType} autoCapitalize={keyboardType === 'email-address' ? 'none' : 'sentences'} autoCorrect={false} style={[styles.field, allowVisibilityToggle && styles.fieldWithToggle]} />
+      <TextInput value={value} onChangeText={onChangeText} placeholder={placeholder} placeholderTextColor={fieldBackground === '#1B2823' ? '#91A39B' : '#91A5A0'} secureTextEntry={secureTextEntry && !visible} keyboardType={keyboardType} autoCapitalize={keyboardType === 'email-address' ? 'none' : 'sentences'} autoCorrect={false} style={[styles.field, allowVisibilityToggle && styles.fieldWithToggle]} />
       {allowVisibilityToggle && <TouchableOpacity accessibilityRole="button" accessibilityLabel={visible ? 'Ocultar senha' : 'Mostrar senha'} onPress={() => setVisible(current => !current)} style={styles.visibilityButton}><Text style={styles.visibilityText}>{visible ? 'Ocultar' : 'Ver'}</Text></TouchableOpacity>}
     </View>
   );
@@ -574,6 +661,15 @@ const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: '#FFFFFF' },
   content: { flexGrow: 1, paddingHorizontal: 24, paddingTop: 26, paddingBottom: 30 },
   greeting: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, marginBottom: 20 },
+  homeBrand: { flexDirection: 'row', alignItems: 'center', gap: 9, marginBottom: 14 },
+  homeGreeting: { marginTop: 0, marginBottom: 20 },
+  homeBrandSymbol: { width: 34, height: 30, flexDirection: 'row', justifyContent: 'center', alignItems: 'flex-end' },
+  homeBrandPage: { width: 15, height: 17, borderWidth: 1.5, borderColor: '#55A18E', backgroundColor: '#F8FDFC' },
+  homeBrandPageLeft: { borderTopLeftRadius: 10, borderTopRightRadius: 3, transform: [{ skewY: '-7deg' }] },
+  homeBrandPageRight: { borderTopRightRadius: 10, borderTopLeftRadius: 3, transform: [{ skewY: '7deg' }] },
+  homeBrandSpine: { position: 'absolute', width: 2, height: 18, backgroundColor: '#55A18E', bottom: 0 },
+  homeBrandLeaf: { position: 'absolute', width: 7, height: 12, borderTopLeftRadius: 9, borderBottomRightRadius: 9, backgroundColor: '#55A18E', right: 5, top: 0, transform: [{ rotate: '18deg' }] },
+  homeBrandText: { fontSize: 21, fontWeight: '800', letterSpacing: -0.4, color: '#499987' },
   eyebrow: { fontSize: 11, color: '#88A59C', fontWeight: '700', marginBottom: 7 },
   heading: { fontSize: 25, fontWeight: '800', color: '#263C37' },
   subtitle: { fontSize: 14, color: '#7B8E88', marginTop: 5, lineHeight: 21 },
@@ -714,6 +810,11 @@ const styles = StyleSheet.create({
   supportText: { fontSize: 13, lineHeight: 19, color: '#687B74', marginTop: 5 },
   supportEmail: { fontSize: 14, fontWeight: '600', color: '#398A78', marginTop: 8 },
   supportButtonText: { color: '#398A78', fontWeight: '600', fontSize: 13, marginTop: 8 },
+  accessibilityControls: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
+  accessibilityButton: { width: 48, height: 48, borderRadius: 16, backgroundColor: '#EAF5F0', alignItems: 'center', justifyContent: 'center' },
+  accessibilityButtonText: { fontSize: 19, fontWeight: '800', color: '#398A78' },
+  accessibilityValue: { flex: 1, alignItems: 'center' },
+  accessibilityReset: { alignItems: 'center', paddingTop: 16, marginTop: 14, borderTopWidth: 1, borderColor: '#E8EFEB' },
   settingsGroup: { marginTop: 20, borderRadius: 16, borderWidth: 1, borderColor: '#E7EEEA', backgroundColor: '#FFFFFF', paddingHorizontal: 16 },
   preferenceRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 14, minHeight: 76, paddingVertical: 12, borderBottomWidth: 1, borderColor: '#E9EFEC' },
   preferenceCopy: { flex: 1, gap: 3 },
@@ -735,6 +836,8 @@ type StyleSet = typeof styles;
 const darkOverrides: Record<string, object> = {
   safe: { backgroundColor: "#101714" }, content: { backgroundColor: "#101714" },
   heading: { color: "#EAF3EF" }, subtitle: { color: "#A9B9B2" }, eyebrow: { color: "#8BC9B4" },
+  homeBrandPage: { backgroundColor: "#1B2823", borderColor: "#68B79F" }, homeBrandLeaf: { backgroundColor: "#68B79F" }, homeBrandSpine: { backgroundColor: "#68B79F" }, homeBrandText: { color: "#8BD0B8" },
+  accessibilityButton: { backgroundColor: "#22352E" }, accessibilityButtonText: { color: "#8BD0B8" }, accessibilityReset: { borderColor: "#2C3A34" },
   avatarSmall: { backgroundColor: "#21362F" }, avatar: { backgroundColor: "#21362F" }, avatarText: { color: "#86CBB3" },
   search: { backgroundColor: "#1C2924" }, searchIcon: { color: "#83C9B1" }, searchInput: { color: "#EAF3EF" },
   sectionTitle: { color: "#E6F0EC" }, categoryArrowButton: { backgroundColor: "#22352E" }, categoryArrow: { color: "#83C9B1" },
@@ -754,3 +857,18 @@ const darkOverrides: Record<string, object> = {
   settingsGroup: { backgroundColor: "#18231F", borderColor: "#2C3A34" }, preferenceRow: { borderColor: "#2C3A34" }, widgetOption: { backgroundColor: "#18231F", borderColor: "#2C3A34" }, widgetOptionSelected: { backgroundColor: "#1F382F", borderColor: "#68B79F" }, widgetPreview: { backgroundColor: "#21362F" }, widgetBrand: { color: "#8BD0B8" }, widgetPreviewTitle: { color: "#E6F0EC" }, widgetPreviewSubtitle: { color: "#A9B9B2" }, widgetSelectLabel: { color: "#8BD0B8" }, myBooksEyebrow: { color: "#8BC9B4" }, emptyIcon: { color: "#8BD0B8" }
 };
 const darkStyles = Object.fromEntries(Object.entries(styles).map(([key, baseStyle]) => [key, darkOverrides[key] ? [baseStyle, darkOverrides[key]] : baseStyle])) as StyleSet;
+
+function scaleTextStyles(styleSet: StyleSet, scale: number): StyleSet {
+  if (scale === 1) return styleSet;
+  const scaledEntries = Object.entries(styleSet).map(([key, style]) => {
+    const flattened = StyleSheet.flatten(style as never) as unknown as Record<string, unknown> | undefined;
+    if (!flattened) return [key, style];
+    const adjusted = { ...flattened };
+    for (const property of ['fontSize', 'lineHeight'] as const) {
+      const value = adjusted[property];
+      if (typeof value === 'number') adjusted[property] = Math.round(value * scale);
+    }
+    return [key, adjusted];
+  });
+  return Object.fromEntries(scaledEntries) as StyleSet;
+}

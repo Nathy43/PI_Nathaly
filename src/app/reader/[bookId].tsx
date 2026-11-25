@@ -5,6 +5,9 @@ import { WebView, type WebViewMessageEvent } from 'react-native-webview';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { useAuth } from '@/providers/auth-provider';
 import { loadBookDocument, saveBookProgress, type BookLoan } from '@/lib/book-loans';
+import PdfBrowserViewer from '@/components/pdf-browser-viewer';
+import { loadPdfReader } from '@/lib/pdf-reader';
+import type { PdfReaderComponent, PdfReaderRef } from '@/lib/pdf-reader-types';
 
 type ReaderWebViewProps = { ref?: Ref<WebView>; originWhitelist: string[]; source: { html: string }; onMessage: (event: WebViewMessageEvent) => void; javaScriptEnabled: boolean; domStorageEnabled: boolean; style?: StyleProp<ViewStyle> };
 const ReaderWebView = WebView as unknown as ComponentType<ReaderWebViewProps>;
@@ -14,8 +17,6 @@ type ReaderDocument = {
   file: string | null;
   format: 'epub' | 'pdf' | null;
 };
-type PdfModule = typeof import('react-native-pdf');
-type PdfRef = import('react-native-pdf').PdfRef;
 
 function createEpubHtml(fileUrl: string, cfi: string | null, fontSize: number, nightMode: boolean) {
   const initialCfi = JSON.stringify(cfi ?? '');
@@ -49,10 +50,11 @@ export default function ReaderScreen() {
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [progress, setProgress] = useState(0);
-  const [pdfScale, setPdfScale] = useState(1);
-  const [PdfView, setPdfView] = useState<PdfModule['default'] | null>(null);
+  const [pdfScale, setPdfScale] = useState(1.2);
+  const [panMode, setPanMode] = useState(false);
+  const [PdfView, setPdfView] = useState<PdfReaderComponent | null>(null);
   const webRef = useRef<WebView>(null);
-  const pdfRef = useRef<PdfRef | null>(null);
+  const pdfRef = useRef<PdfReaderRef | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingProgress = useRef<{ last_position: string | null; current_page: number; total_pages: number; progress_percent: number } | null>(null);
   const lastPosition = useRef<string | null>(null);
@@ -95,9 +97,9 @@ export default function ReaderScreen() {
     if (document?.format !== 'pdf' || !document.file) return;
     if (Platform.OS === 'web' || Constants.executionEnvironment === ExecutionEnvironment.StoreClient) return;
     let active = true;
-    import('react-native-pdf')
-      .then(module => { if (active) setPdfView(() => module.default); })
-      .catch(() => { if (active) setMessage('N\u00e3o foi poss\u00edvel carregar o leitor de PDF. Recompile o app e tente novamente.'); });
+    loadPdfReader()
+      .then(module => { if (active && module) setPdfView(() => module); })
+      .catch(() => { if (active) setMessage('Não foi possível carregar o leitor de PDF. Recompile o app e tente novamente.'); });
     return () => { active = false; };
   }, [document?.file, document?.format]);
 
@@ -143,14 +145,6 @@ export default function ReaderScreen() {
     webRef.current?.injectJavaScript('window.readerCommand && window.readerCommand(' + JSON.stringify(action) + '); true;');
   };
 
-  const goHome = async () => {
-    if (saveTimer.current) {
-      clearTimeout(saveTimer.current);
-      saveTimer.current = null;
-      await persistProgress(pendingProgress.current);
-    }
-    router.replace('/');
-  };
   const goBack = async () => {
     if (saveTimer.current) {
       clearTimeout(saveTimer.current);
@@ -163,11 +157,22 @@ export default function ReaderScreen() {
 
   const controls = (action: string, label: string, value: string) => <TouchableOpacity accessibilityRole="button" accessibilityLabel={label} onPress={() => {
     if (document?.format === 'pdf') {
-      if (action === 'next') pdfRef.current?.setPage(Math.min(totalPages, page + 1));
+      if (Platform.OS === 'web' && (action === 'next' || action === 'previous')) {
+        const nextPage = action === 'next' ? Math.min(totalPages, page + 1) : Math.max(1, page - 1);
+        const percent = Math.min(100, Math.round((nextPage / totalPages) * 100));
+        setPage(nextPage);
+        setProgress(percent);
+        queueProgress({ last_position: null, current_page: nextPage, total_pages: totalPages, progress_percent: percent });
+      } else if (action === 'next') pdfRef.current?.setPage(Math.min(totalPages, page + 1));
       else if (action === 'previous') pdfRef.current?.setPage(Math.max(1, page - 1));
       else setPdfScale(scale => Math.min(3, Math.max(0.7, scale + (action === 'font+' ? 0.15 : -0.15))));
     } else runEpubCommand(action);
   }} style={[styles.control, { backgroundColor: theme.control }]}><Text style={[styles.controlText, { color: theme.foreground }]}>{value}</Text></TouchableOpacity>;
+
+  const handlePdfLoadComplete = useCallback((pages: number) => {
+    setTotalPages(Math.max(1, pages));
+    setPage(current => Math.min(current, Math.max(1, pages)));
+  }, []);
 
   const html = document?.file && document.format === 'epub'
     ? createEpubHtml(document.file, initialCfi ?? document.loan.last_position, fontSize, false)
@@ -178,10 +183,10 @@ export default function ReaderScreen() {
     <StatusBar barStyle={nightMode ? 'light-content' : 'dark-content'} />
     <View style={styles.header}>
       <View style={styles.navButtons}>
-        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Ir para o in\u00edcio" onPress={() => void goHome()} style={[styles.control, { backgroundColor: theme.control }]}><Text style={[styles.homeIcon, { color: theme.accent }]}>\u2302</Text></TouchableOpacity>
         <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar \u00e0 tela anterior" onPress={() => void goBack()} style={[styles.control, { backgroundColor: theme.control }]}><Text style={[styles.controlText, { color: theme.foreground }]}>{'\u2039'}</Text></TouchableOpacity>
       </View>
       <Text numberOfLines={1} style={[styles.title, { color: theme.foreground }]}>{document?.loan.book_title ?? 'Leitor'}</Text>
+      {Platform.OS === 'web' && document?.format === 'pdf' ? <TouchableOpacity accessibilityRole="button" accessibilityLabel={panMode ? 'Desativar modo de arrastar' : 'Ativar modo de arrastar'} onPress={() => setPanMode(enabled => !enabled)} style={[styles.control, { backgroundColor: panMode ? theme.accent : theme.control }]}><Text style={[styles.controlText, { color: panMode ? '#FFFFFF' : theme.foreground }]}>✋</Text></TouchableOpacity> : null}
       <TouchableOpacity accessibilityRole="button" accessibilityLabel={nightMode ? 'Ativar tema claro' : 'Ativar tema noturno'} onPress={() => {
         const nextNightMode = !nightMode;
         setNightMode(nextNightMode);
@@ -210,8 +215,8 @@ export default function ReaderScreen() {
             domStorageEnabled
             style={{ flex: 1, backgroundColor: theme.background }}
           />
-        : document?.format === 'pdf' && Platform.OS === 'web' ? <Text style={[styles.notice, { color: theme.muted }]}>A leitura de PDF est\u00e1 dispon\u00edvel no aplicativo para celular.</Text>
-        : document?.format === 'pdf' && Constants.executionEnvironment === ExecutionEnvironment.StoreClient ? <Text style={[styles.notice, { color: theme.muted }]}>Para ler PDFs, abra o app em uma development build; o Expo Go n\u00e3o inclui o leitor nativo de PDF.</Text>
+        : document?.format === 'pdf' && Platform.OS === 'web' && document.file ? <PdfBrowserViewer uri={document.file} page={page} scale={pdfScale} panMode={panMode} onLoadComplete={handlePdfLoadComplete} />
+        : document?.format === 'pdf' && Constants.executionEnvironment === ExecutionEnvironment.StoreClient ? <Text style={[styles.notice, { color: theme.muted }]}>{'Para ler PDFs, abra o app em uma development build; o Expo Go não inclui o leitor nativo de PDF.'}</Text>
         : document?.format === 'pdf' && document.file && PdfView ? <PdfView
             ref={pdfRef}
             source={{ uri: document.file }}
@@ -233,18 +238,17 @@ export default function ReaderScreen() {
             onError={() => setMessage('N\u00e3o foi poss\u00edvel abrir este PDF.')}
           />
         : document?.format === 'pdf' && !message ? <Text style={[styles.notice, { color: theme.muted }]}>Carregando leitor de PDF...</Text>
-        : <Text style={[styles.notice, { color: theme.muted }]}>A leitura deste formato ainda n\u00e3o est\u00e1 dispon\u00edvel nesta plataforma.</Text>}
+        : <Text style={[styles.notice, { color: theme.muted }]}>{'A leitura deste formato ainda não está disponível nesta plataforma.'}</Text>}
     </View>
   </SafeAreaView>;
 }
 
 const styles = StyleSheet.create({
   safe: { flex: 1 },
-  header: { minHeight: 58, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  header: { minHeight: 72, paddingTop: 14, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
   navButtons: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   control: { width: 40, height: 40, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
   controlText: { fontSize: 20, fontWeight: '600' },
-  homeIcon: { fontSize: 23, fontWeight: '600' },
   title: { flex: 1, fontSize: 16, fontWeight: '700', textAlign: 'center' },
   toolbar: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 8 },
   pageInfo: { minWidth: 74, alignItems: 'center' },

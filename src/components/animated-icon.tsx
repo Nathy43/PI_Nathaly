@@ -16,13 +16,12 @@ export function AnimatedSplashOverlay({ ready }: { ready: boolean }) {
   }, [markOpacity, markScale]);
 
   useEffect(() => {
-    if (!ready) return;
     const timer = setTimeout(() => {
       SplashScreen.hideAsync().catch(() => undefined);
       Animated.timing(opacity, { toValue: 0, duration: 360, easing: Easing.out(Easing.ease), useNativeDriver: true }).start(({ finished }) => {
         if (finished) setVisible(false);
       });
-    }, 1100);
+    }, ready ? 1100 : 5000);
     return () => clearTimeout(timer);
   }, [opacity, ready]);
 

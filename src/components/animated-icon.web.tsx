@@ -10,8 +10,7 @@ export function AnimatedSplashOverlay({ ready }: { ready: boolean }) {
   const [visible, setVisible] = useState(true);
 
   useEffect(() => {
-    if (!ready) return;
-    const timer = setTimeout(() => setVisible(false), 1500);
+    const timer = setTimeout(() => setVisible(false), ready ? 1100 : 5000);
     return () => clearTimeout(timer);
   }, [ready]);
 

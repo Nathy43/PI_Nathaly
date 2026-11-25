@@ -100,3 +100,24 @@ export async function saveBookProgress(userId: string, loanId: string, progress:
     .is('returned_at', null);
   if (error) throw error;
 }
+
+export async function restartBookProgress(userId: string, loanId: string) {
+  const now = new Date().toISOString();
+  const { data, error } = await supabase
+    .from('book_loans')
+    .update({
+      last_position: null,
+      current_page: 1,
+      total_pages: 1,
+      progress_percent: 0,
+      started_at: null,
+      updated_at: now,
+    })
+    .eq('id', loanId)
+    .eq('user_id', userId)
+    .is('returned_at', null)
+    .select('*')
+    .single();
+  if (error) throw error;
+  return data as BookLoan;
+}

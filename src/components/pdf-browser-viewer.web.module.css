@@ -1,0 +1,26 @@
+.scroller {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: none;
+}
+
+.panEnabled {
+  cursor: grab;
+  touch-action: none;
+}
+
+.panEnabled:active {
+  cursor: grabbing;
+}
+
+.scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.page {
+  display: block;
+  margin: 12px auto;
+  max-width: none;
+  background: #fff;
+}

@@ -12,22 +12,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let mounted = true;
+    let receivedAuthEvent = false;
+    const loadingFallback = setTimeout(() => {
+      if (mounted) setLoading(false);
+    }, 5000);
+
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (mounted) {
+        receivedAuthEvent = true;
+        clearTimeout(loadingFallback);
         setSession(nextSession);
         setLoading(false);
       }
     });
 
-    supabase.auth.getSession().then(({ data }) => {
-      if (mounted) {
-        setSession(data.session);
+    supabase.auth.getSession()
+      .then(({ data }) => {
+        if (!mounted) return;
+        clearTimeout(loadingFallback);
+        if (!receivedAuthEvent) setSession(data.session);
         setLoading(false);
-      }
-    });
+      })
+      .catch(() => {
+        if (!mounted) return;
+        clearTimeout(loadingFallback);
+        setLoading(false);
+      });
 
     return () => {
       mounted = false;
+      clearTimeout(loadingFallback);
       subscription.unsubscribe();
     };
   }, []);
