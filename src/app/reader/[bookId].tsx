@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type Ref } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { SafeAreaView, StatusBar, StyleSheet, Text, TouchableOpacity, View, Platform, type StyleProp, type ViewStyle } from 'react-native';
-import { WebView, type WebViewMessageEvent } from 'react-native-webview';
+import { SafeAreaView, StatusBar, StyleSheet, Text, TouchableOpacity, View, Platform } from 'react-native';
+import EpubReader from '../../components/epub-reader';
+import type { EpubPosition, EpubReaderHandle } from '@/components/epub-reader-types';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { useAuth } from '@/providers/auth-provider';
 import { loadBookDocument, saveBookProgress, type BookLoan } from '@/lib/book-loans';
@@ -9,33 +10,11 @@ import PdfBrowserViewer from '@/components/pdf-browser-viewer';
 import { loadPdfReader } from '@/lib/pdf-reader';
 import type { PdfReaderComponent, PdfReaderRef } from '@/lib/pdf-reader-types';
 
-type ReaderWebViewProps = { ref?: Ref<WebView>; originWhitelist: string[]; source: { html: string }; onMessage: (event: WebViewMessageEvent) => void; javaScriptEnabled: boolean; domStorageEnabled: boolean; style?: StyleProp<ViewStyle> };
-const ReaderWebView = WebView as unknown as ComponentType<ReaderWebViewProps>;
-
 type ReaderDocument = {
   loan: Pick<BookLoan, 'id' | 'book_title' | 'current_page' | 'total_pages' | 'progress_percent' | 'last_position'>;
   file: string | null;
   format: 'epub' | 'pdf' | null;
 };
-
-function createEpubHtml(fileUrl: string, cfi: string | null, fontSize: number, nightMode: boolean) {
-  const initialCfi = JSON.stringify(cfi ?? '');
-  const source = JSON.stringify(fileUrl);
-  const initialTheme = JSON.stringify(nightMode);
-  return [
-    '<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">',
-    '<style>html,body,#reader{height:100%;width:100%;margin:0;overflow:hidden}body{font-family:Georgia,serif}</style>',
-    '<script src="https://cdn.jsdelivr.net/npm/epubjs@0.3.93/dist/epub.min.js"></script></head>',
-    '<body><div id="reader"></div><script>',
-    'var source=', source, ';var savedCfi=', initialCfi, ';var dark=', initialTheme, ';',
-    'var book=ePub(source);var rendition=book.renderTo("reader",{width:"100%",height:"100%",flow:"paginated",spread:"none"});',
-    'function applyTheme(){rendition.themes.default({body:{color:dark?"#EEEAE2":"#27352F",background:dark?"#171B19":"#FFFFFF","font-size":"', String(fontSize), 'px",padding:"0 22px", "line-height":"1.7"}})}',
-    'applyTheme();book.ready.then(function(){return book.locations.generate(1000)}).then(function(){return rendition.display(savedCfi||undefined)}).catch(function(e){window.ReactNativeWebView.postMessage(JSON.stringify({type:"error",message:String(e)}))});',
-    'rendition.on("relocated",function(loc){var total=book.locations.length()||1;var pct=Math.max(0,Math.min(100,Math.round((loc.start.percentage||0)*100)));var page=Math.max(1,Math.ceil((loc.start.percentage||0)*total));window.ReactNativeWebView.postMessage(JSON.stringify({type:"position",cfi:loc.start.cfi,page:page,total:total,percent:pct}))});',
-    'window.readerCommand=function(action){if(action==="next")rendition.next();if(action==="previous")rendition.prev();if(action==="font+"){', 'var size=parseInt(document.body.style.fontSize||"', String(fontSize), '",10)+1;document.body.style.fontSize=size+"px";rendition.themes.fontSize(size+"px")}if(action==="font-"){var size=parseInt(document.body.style.fontSize||"', String(fontSize), '",10)-1;document.body.style.fontSize=Math.max(14,size)+"px";rendition.themes.fontSize(Math.max(14,size)+"px")}if(action==="theme-night"){dark=true;applyTheme()}if(action==="theme-day"){dark=false;applyTheme()}};',
-    '</script></body></html>'
-  ].join('');
-}
 
 export default function ReaderScreen() {
   const params = useLocalSearchParams<{ bookId?: string | string[] }>();
@@ -53,7 +32,7 @@ export default function ReaderScreen() {
   const [pdfScale, setPdfScale] = useState(1.2);
   const [panMode, setPanMode] = useState(false);
   const [PdfView, setPdfView] = useState<PdfReaderComponent | null>(null);
-  const webRef = useRef<WebView>(null);
+  const webRef = useRef<EpubReaderHandle>(null);
   const pdfRef = useRef<PdfReaderRef | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingProgress = useRef<{ last_position: string | null; current_page: number; total_pages: number; progress_percent: number } | null>(null);
@@ -126,23 +105,22 @@ export default function ReaderScreen() {
     }
   }, [persistProgress]);
 
-  const handleEpubMessage = (event: WebViewMessageEvent) => {
-    try {
-      const data = JSON.parse(event.nativeEvent.data) as { type: string; cfi?: string; page?: number; total?: number; percent?: number; message?: string };
-      if (data.type === 'error') { setMessage('N\u00e3o foi poss\u00edvel renderizar este EPUB.'); return; }
-      if (data.type !== 'position') return;
-      const nextPage = Math.max(1, data.page ?? 1);
-      const total = Math.max(1, data.total ?? 1);
-      const percent = Math.max(0, Math.min(100, data.percent ?? 0));
-      setPage(nextPage);
-      setTotalPages(total);
-      setProgress(percent);
-      queueProgress({ last_position: data.cfi ?? null, current_page: nextPage, total_pages: total, progress_percent: percent });
-    } catch { setMessage('O leitor recebeu uma posi\u00e7\u00e3o inv\u00e1lida do arquivo.'); }
-  };
+  const handleEpubPosition = useCallback((position: EpubPosition) => {
+    const nextPage = Math.max(1, position.page);
+    const total = Math.max(1, position.total);
+    const percent = Math.max(0, Math.min(100, position.percent));
+    setPage(nextPage);
+    setTotalPages(total);
+    setProgress(percent);
+    queueProgress({ last_position: position.cfi, current_page: nextPage, total_pages: total, progress_percent: percent });
+  }, [queueProgress]);
+
+  const handleEpubError = useCallback(() => {
+    setMessage('Nao foi possivel renderizar o EPUB. Verifique se o arquivo esta valido e acessivel no Supabase Storage.');
+  }, []);
 
   const runEpubCommand = (action: string) => {
-    webRef.current?.injectJavaScript('window.readerCommand && window.readerCommand(' + JSON.stringify(action) + '); true;');
+    webRef.current?.command(action);
   };
 
   const goBack = async () => {
@@ -174,10 +152,6 @@ export default function ReaderScreen() {
     setPage(current => Math.min(current, Math.max(1, pages)));
   }, []);
 
-  const html = document?.file && document.format === 'epub'
-    ? createEpubHtml(document.file, initialCfi ?? document.loan.last_position, fontSize, false)
-    : null;
-
   return <SafeAreaView style={[styles.safe, { backgroundColor: theme.background }]}>
     <Stack.Screen options={{ headerShown: false }} />
     <StatusBar barStyle={nightMode ? 'light-content' : 'dark-content'} />
@@ -206,14 +180,14 @@ export default function ReaderScreen() {
       {(authLoading || (Boolean(session?.user) && loading)) ? <Text style={[styles.notice, { color: theme.muted }]}>Abrindo seu livro...</Text>
         : (!session?.user && !authLoading) ? <Text style={[styles.notice, { color: theme.muted }]}>Entre na sua conta para abrir um livro emprestado.</Text>
         : message ? <Text style={[styles.notice, { color: theme.muted }]}>{message}</Text>
-        : document?.format === 'epub' && html ? <ReaderWebView
+        : document?.format === 'epub' && document.file ? <EpubReader
             ref={webRef}
-            originWhitelist={['*']}
-            source={{ html }}
-            onMessage={handleEpubMessage}
-            javaScriptEnabled
-            domStorageEnabled
-            style={{ flex: 1, backgroundColor: theme.background }}
+            uri={document.file}
+            initialCfi={initialCfi ?? document.loan.last_position}
+            fontSize={fontSize}
+            nightMode={nightMode}
+            onPosition={handleEpubPosition}
+            onError={handleEpubError}
           />
         : document?.format === 'pdf' && Platform.OS === 'web' && document.file ? <PdfBrowserViewer uri={document.file} page={page} scale={pdfScale} panMode={panMode} onLoadComplete={handlePdfLoadComplete} />
         : document?.format === 'pdf' && Constants.executionEnvironment === ExecutionEnvironment.StoreClient ? <Text style={[styles.notice, { color: theme.muted }]}>{'Para ler PDFs, abra o app em uma development build; o Expo Go não inclui o leitor nativo de PDF.'}</Text>

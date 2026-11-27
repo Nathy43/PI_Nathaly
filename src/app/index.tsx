@@ -9,7 +9,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '@/lib/supabase';
 import { exchangeGoogleOAuthCode } from '@/lib/google-oauth';
 import { books, getBookRating, isBookRatingEstimated, type Book } from '@/constants/catalog';
-import { borrowBook, listActiveBookLoans, restartBookProgress, type BookLoan } from '@/lib/book-loans';
+import { borrowBook, getBookId, listActiveBookLoans, restartBookProgress, type BookLoan } from '@/lib/book-loans';
+import { createReadingGroup, getReadingGroupInviteCode, joinPublicReadingGroup, joinReadingGroup, leaveReadingGroup, listMyReadingGroups, listPublicReadingGroups, listReadingGroupMessages, sendReadingGroupMessage, type ReadingGroup, type ReadingGroupMessage } from '@/lib/reading-groups';
 import { getPasswordStrength, meetsPasswordRequirements } from '@/lib/password-rules';
 import { useAuth } from '@/providers/auth-provider';
 import { SafeAreaView, ScrollView, StatusBar, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View, Platform, type ScrollViewInstance } from 'react-native';
@@ -29,7 +30,7 @@ const faqItems = [
   { question: 'Como encontro um livro?', answer: 'Abra Explorar livros e use a busca ou selecione uma categoria para filtrar o catálogo.' },
   { question: 'Como acompanho minhas leituras?', answer: 'Abra um livro e toque em Emprestar livro. Depois acompanhe o andamento em Meus livros.' },
 ];
-type Screen = 'Início' | 'Meus livros' | 'Explorar' | 'Perfil' | 'Entrar' | 'Cadastro' | 'Detalhes' | 'Configurações' | 'Ajuda e suporte' | 'Favoritos' | 'Notificações' | 'Lembretes de leitura' | 'Privacidade' | 'Dados pessoais' | 'Seguranca da conta' | 'Politica de privacidade' | 'Excluir conta' | 'Acessibilidade';
+type Screen = 'Início' | 'Meus livros' | 'Explorar' | 'Clubes' | 'Criar clube' | 'Descobrir clubes' | 'Detalhes do clube' | 'Perfil' | 'Entrar' | 'Cadastro' | 'Detalhes' | 'Configurações' | 'Ajuda e suporte' | 'Favoritos' | 'Notificações' | 'Lembretes de leitura' | 'Privacidade' | 'Dados pessoais' | 'Seguranca da conta' | 'Politica de privacidade' | 'Excluir conta' | 'Acessibilidade';
 
 export default function HomeScreen() {
   const [screen, setScreen] = useState<Screen>('Início');
@@ -61,12 +62,48 @@ export default function HomeScreen() {
   const visibleLoans = tab === 'Em andamento'
     ? borrowed.filter(loan => Number(loan.progress_percent) < 100)
     : borrowed.filter(loan => Number(loan.progress_percent) >= 100);
+  const clubBookOptions = useMemo(() => {
+    const loanedBookTitles = new Set(borrowed.map(loan => loan.book_title));
+    return books.filter(book => loanedBookTitles.has(book.title));
+  }, [borrowed]);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [registered, setRegistered] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [myReadingGroups, setMyReadingGroups] = useState<ReadingGroup[]>([]);
+  const [publicReadingGroups, setPublicReadingGroups] = useState<ReadingGroup[]>([]);
+  const [selectedReadingGroup, setSelectedReadingGroup] = useState<ReadingGroup | null>(null);
+  const [clubTab, setClubTab] = useState<'Livro' | 'Comentários'>('Livro');
+  const [clubMessages, setClubMessages] = useState<ReadingGroupMessage[]>([]);
+  const [clubMessageDraft, setClubMessageDraft] = useState('');
+  const [clubInviteCode, setClubInviteCode] = useState('');
+  const [clubDetailLoading, setClubDetailLoading] = useState(false);
+  const [clubSearchQuery, setClubSearchQuery] = useState('');
+  const [clubCategory, setClubCategory] = useState('Todos');
+  const clubCategoryScrollRef = useRef<ScrollViewInstance | null>(null);
+  const clubCategoryScrollOffset = useRef(0);
+  const clubCategories = ['Todos', 'Romance', 'Suspense', 'Fantasia', 'Outros'];
+  const filteredPublicReadingGroups = publicReadingGroups.filter(group => {
+    const normalizedQuery = clubSearchQuery.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+    const searchableText = (group.book_title + ' ' + group.name + ' ' + group.book_author).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const bookCategory = books.find(book => book.title === group.book_title)?.category;
+    const categoryMatches = clubCategory === 'Todos' || (clubCategory === 'Outros' ? !['Romance', 'Suspense', 'Fantasia'].includes(bookCategory ?? '') : bookCategory === clubCategory);
+    return categoryMatches && searchableText.includes(normalizedQuery);
+  });
+  const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupsError, setGroupsError] = useState('');
+  const [groupNotice, setGroupNotice] = useState('');
+  const [groupName, setGroupName] = useState('');
+  const [groupDescription, setGroupDescription] = useState('');
+  const [groupBookTitle, setGroupBookTitle] = useState('');
+  const selectedClubBookTitle = clubBookOptions.some(book => book.title === groupBookTitle)
+    ? groupBookTitle
+    : clubBookOptions[0]?.title ?? '';
+  const [groupIsPublic, setGroupIsPublic] = useState(true);
+  const [inviteCode, setInviteCode] = useState('');
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof window === 'undefined') return;
     const pendingKey = 'livrofacil.google-oauth-pending';
@@ -153,8 +190,11 @@ export default function HomeScreen() {
     if (!settingsLoaded) return;
     AsyncStorage.multiSet([['@livrofacil/dark-mode', String(darkMode)], ['@livrofacil/notifications-enabled', String(notificationsEnabled)], ['@livrofacil/reading-widget', selectedWidget], ['@livrofacil/text-scale', String(textScale)]]).catch(() => {});
   }, [darkMode, notificationsEnabled, selectedWidget, settingsLoaded, textScale]);
+  const mainScrollRef = useRef<ScrollViewInstance | null>(null);
   const categoryScrollRef = useRef<ScrollViewInstance | null>(null);
   const categoryScrollOffset = useRef(0);
+  const clubBookScrollRef = useRef<ScrollViewInstance | null>(null);
+  const clubBookScrollOffset = useRef(0);
   const canScrollCategoriesBackRef = useRef(false);
   const [canScrollCategoriesBack, setCanScrollCategoriesBack] = useState(false);
   const exploreCategoryScrollRef = useRef<ScrollViewInstance | null>(null);
@@ -190,6 +230,11 @@ export default function HomeScreen() {
     exploreCategoryScrollRef.current?.scrollTo({ x: nextOffset, animated: true });
     updateExploreCategoryScrollOffset(nextOffset);
   };
+  const scrollClubCategories = (direction: -1 | 1) => {
+    const nextOffset = Math.max(0, clubCategoryScrollOffset.current + 145 * direction);
+    clubCategoryScrollOffset.current = nextOffset;
+    clubCategoryScrollRef.current?.scrollTo({ x: nextOffset, animated: true });
+  };
   const updateFeaturedScrollOffset = (offset: number) => {
     featuredScrollOffset.current = offset;
     const canGoBack = offset > 12;
@@ -207,6 +252,145 @@ export default function HomeScreen() {
   const open = (s: Screen) => setScreen(s);
   const adjustTextScale = (amount: number) => setTextScale(current => Math.round(Math.max(0.8, Math.min(1.4, current + amount)) * 100) / 100);
   const openMyBooks = () => { setTab('Em andamento'); open('Meus livros'); };
+  const loadMyGroups = async () => {
+    setGroupsLoading(true);
+    setGroupsError('');
+    try { setMyReadingGroups(await listMyReadingGroups()); }
+    catch { setGroupsError('Não foi possível carregar os clubes. Confira se a migração de grupos foi aplicada no Supabase.'); }
+    finally { setGroupsLoading(false); }
+  };
+  const loadPublicGroups = async () => {
+    setGroupsLoading(true);
+    setGroupsError('');
+    try { setPublicReadingGroups(await listPublicReadingGroups()); }
+    catch { setGroupsError('Não foi possível carregar os clubes. Confira se a migração de grupos foi aplicada no Supabase.'); }
+    finally { setGroupsLoading(false); }
+  };
+  const openClubs = () => {
+    setGroupsError('');
+    setGroupNotice('');
+    setScreen('Clubes');
+    void loadMyGroups();
+  };
+  const openClubDiscovery = () => {
+    setGroupsError('');
+    setGroupNotice('');
+    setScreen('Descobrir clubes');
+    mainScrollRef.current?.scrollTo({ y: 0, animated: true });
+    void loadPublicGroups();
+  };
+  const submitCreateReadingGroup = async () => {
+    const book = clubBookOptions.find(item => item.title === selectedClubBookTitle);
+    setGroupsError('');
+    setGroupNotice('');
+    if (groupName.trim().length < 2) { setGroupsError('O nome do clube precisa ter pelo menos 2 caracteres.'); return; }
+    if (groupName.trim().length > 50) { setGroupsError('O nome do clube pode ter até 50 caracteres.'); return; }
+    if (groupDescription.length > 300) { setGroupsError('A descrição pode ter até 300 caracteres.'); return; }
+    if (!book) { setGroupsError('Empreste um livro antes de criar um clube.'); return; }
+    setGroupSubmitting(true);
+    try {
+      const created = await createReadingGroup({ name: groupName.trim(), description: groupDescription.trim(), bookId: getBookId(book.title), bookTitle: book.title, bookAuthor: book.author, isPublic: groupIsPublic });
+      setGroupNotice('Clube criado! Compartilhe o código de convite: ' + created.invite_code);
+      setGroupName('');
+      setGroupDescription('');
+      setScreen('Clubes');
+      void loadMyGroups();
+    } catch {
+      setGroupsError('Não foi possível criar o clube. Confira sua conexão e tente novamente.');
+    } finally {
+      setGroupSubmitting(false);
+    }
+  };
+  const submitJoinReadingGroup = async () => {
+    if (!inviteCode.trim()) { setGroupsError('Digite o código de convite.'); return; }
+    setGroupSubmitting(true);
+    setGroupsError('');
+    setGroupNotice('');
+    try {
+      const joined = await joinReadingGroup(inviteCode.trim());
+      setGroupNotice('Você entrou no clube “' + joined.name + '”.');
+      setInviteCode('');
+      setScreen('Clubes');
+      void loadMyGroups();
+    } catch {
+      setGroupsError('Não encontramos esse código. Confira e tente novamente.');
+    } finally {
+      setGroupSubmitting(false);
+    }
+  };
+  const submitJoinPublicGroup = async (groupId: string, name: string) => {
+    setGroupSubmitting(true);
+    setGroupsError('');
+    try {
+      await joinPublicReadingGroup(groupId);
+      setGroupNotice('Você entrou no clube “' + name + '”.');
+      setScreen('Clubes');
+      void loadMyGroups();
+    } catch {
+      setGroupsError('Não foi possível entrar nesse clube agora. Tente novamente.');
+    } finally {
+      setGroupSubmitting(false);
+    }
+  };
+
+  const loadReadingGroupDetails = async (group: ReadingGroup) => {
+    setClubDetailLoading(true);
+    setGroupsError('');
+    try {
+      const [messages, inviteCode] = await Promise.all([
+        listReadingGroupMessages(group.group_id),
+        getReadingGroupInviteCode(group.group_id),
+      ]);
+      setClubMessages(messages);
+      setClubInviteCode(inviteCode);
+    } catch {
+      setGroupsError('Nao foi possivel carregar os dados do clube. Tente novamente.');
+    } finally {
+      setClubDetailLoading(false);
+    }
+  };
+  const openMyReadingGroup = (group: ReadingGroup) => {
+    const memberGroup = { ...group, is_member: true };
+    setSelectedReadingGroup(memberGroup);
+    setClubTab('Livro');
+    setClubMessageDraft('');
+    setClubMessages([]);
+    setClubInviteCode('');
+    setGroupsError('');
+    setScreen('Detalhes do clube');
+    void loadReadingGroupDetails(memberGroup);
+  };
+  const postClubMessage = async () => {
+    if (!selectedReadingGroup || !session?.user.id || !clubMessageDraft.trim() || groupSubmitting) return;
+    setGroupSubmitting(true);
+    setGroupsError('');
+    try {
+      const message = await sendReadingGroupMessage(selectedReadingGroup.group_id, session.user.id, clubMessageDraft);
+      setClubMessages(current => [...current, message]);
+      setClubMessageDraft('');
+    } catch {
+      setGroupsError('Nao foi possivel enviar seu comentario. Tente novamente.');
+    } finally {
+      setGroupSubmitting(false);
+    }
+  };
+  const exitReadingGroup = async () => {
+    if (!selectedReadingGroup || groupSubmitting) return;
+    setGroupSubmitting(true);
+    setGroupsError('');
+    try {
+      await leaveReadingGroup(selectedReadingGroup.group_id);
+      setMyReadingGroups(current => current.filter(group => group.group_id !== selectedReadingGroup.group_id));
+      setSelectedReadingGroup(null);
+      setGroupNotice('Voce saiu do clube.');
+      setScreen('Clubes');
+      void loadMyGroups();
+    } catch {
+      setGroupsError('Nao foi possivel sair do clube. Tente novamente.');
+    } finally {
+      setGroupSubmitting(false);
+    }
+  };
   const openLoanReader = (loan: BookLoan) => router.push({ pathname: '/reader/[bookId]', params: { bookId: loan.book_id } });
   const selectedLoan = borrowed.find(loan => loan.book_title === selected.title);
   const selectedLoanCompleted = Number(selectedLoan?.progress_percent ?? 0) >= 100;
@@ -537,7 +721,14 @@ export default function HomeScreen() {
   const submitSearch = () => { if (screen === 'Início') setCategory('Todos'); setScreen('Explorar'); };
 const renderSearch = () => <View style={appStyles.search}><TouchableOpacity accessibilityRole="button" accessibilityLabel="Buscar livros" onPress={submitSearch}><Text style={appStyles.searchIcon}>{String.fromCharCode(8981)}</Text></TouchableOpacity><TextInput value={query} onChangeText={setQuery} onSubmitEditing={submitSearch} returnKeyType="search" placeholder="Buscar livros, autores, gêneros..." placeholderTextColor="#91A5A0" style={appStyles.searchInput} /><View style={appStyles.searchDivider} /><TouchableOpacity accessibilityRole="button" accessibilityLabel="Abrir filtros" onPress={submitSearch} style={appStyles.searchFilterButton}><View style={appStyles.filterIcon}><View style={appStyles.filterTrack}><View style={[appStyles.filterKnob, { left: 3 }]} /></View><View style={appStyles.filterTrack}><View style={[appStyles.filterKnob, { left: 11 }]} /></View><View style={appStyles.filterTrack}><View style={[appStyles.filterKnob, { left: 6 }]} /></View></View></TouchableOpacity></View>;
   const renderBookCard = ({ book, horizontal = false }: { book: Book; horizontal?: boolean }) => <TouchableOpacity style={[appStyles.bookCard, horizontal && appStyles.bookHorizontal]} onPress={() => goDetails(book)}><View style={[appStyles.cover, horizontal && appStyles.coverHorizontal, { backgroundColor: book.color }]}>{book.coverImage ? <Image source={book.coverImage} style={StyleSheet.absoluteFill} contentFit="cover" accessibilityLabel={"Capa de " + book.title} /> : <Text style={appStyles.bookInitial}>{book.cover}</Text>}</View><View style={[appStyles.bookInfo, horizontal && appStyles.bookInfoHorizontal]}><Text numberOfLines={2} ellipsizeMode="tail" style={appStyles.bookTitle}>{book.title}</Text><Text numberOfLines={1} ellipsizeMode="tail" style={appStyles.muted}>{book.author}</Text><Text style={appStyles.rating}>{String.fromCharCode(9733).repeat(Math.round(getBookRating(book)))}{String.fromCharCode(9734).repeat(5 - Math.round(getBookRating(book)))} <Text style={appStyles.muted}>{getBookRating(book).toFixed(1)}{isBookRatingEstimated(book) ? "*" : ""}</Text></Text></View></TouchableOpacity>;
-  const renderBottom = () => <View style={appStyles.bottom}>{[{ label: 'Início', icon: '⌂' }, { label: 'Meus livros', icon: '' }, { label: 'Explorar', icon: '⌕' }, { label: 'Perfil', icon: '' }].map(({ label, icon }) => <TouchableOpacity key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: screen === label }} onPress={() => label === 'Meus livros' ? openMyBooks() : open(label as Screen)} style={[appStyles.navItem, screen === label && appStyles.navItemActive]}><View style={appStyles.navIconSlot}>{label === 'Meus livros' ? <View style={appStyles.openBookIcon}><View style={[appStyles.openBookPage, appStyles.openBookPageLeft, screen === label && appStyles.openBookPageActive]} /><View style={[appStyles.openBookPage, appStyles.openBookPageRight, screen === label && appStyles.openBookPageActive]} /></View> : label === 'Perfil' ? <View style={appStyles.profileNavIcon}><View style={[appStyles.profileNavHead, screen === label && appStyles.profileNavIconActive]} /><View style={[appStyles.profileNavBody, screen === label && appStyles.profileNavIconActive]} /></View> : <Text style={[appStyles.navIcon, screen === label && appStyles.navIconActive]}>{icon}</Text>}</View><Text style={[appStyles.navLabel, screen === label && appStyles.navLabelActive]}>{label}</Text></TouchableOpacity>)}</View>;
+  const renderBottom = () => <View style={appStyles.bottom}>{[{ label: 'Início', icon: '⌂' }, { label: 'Meus livros', icon: '' }, { label: 'Explorar', icon: '⌕' }, { label: 'Clubes', icon: '' }].map(({ label, icon }) => {
+    const selectedItem = label === 'Clubes' ? ['Clubes', 'Criar clube', 'Descobrir clubes'].includes(screen) : screen === label;
+    return <TouchableOpacity key={label} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: selectedItem }} onPress={() => {
+      if (label === 'Meus livros') openMyBooks();
+      else if (label === 'Clubes') openClubs();
+      else open(label as Screen);
+    }} style={[appStyles.navItem, selectedItem && appStyles.navItemActive]}><View style={appStyles.navIconSlot}>{label === 'Meus livros' ? <View style={appStyles.openBookIcon}><View style={[appStyles.openBookPage, appStyles.openBookPageLeft, selectedItem && appStyles.openBookPageActive]} /><View style={[appStyles.openBookPage, appStyles.openBookPageRight, selectedItem && appStyles.openBookPageActive]} /></View> : label === 'Clubes' ? <View style={appStyles.groupsNavIcon}><View style={[appStyles.groupsNavHead, appStyles.groupsNavHeadLeft, selectedItem && appStyles.groupsNavIconActive]} /><View style={[appStyles.groupsNavHead, appStyles.groupsNavHeadRight, selectedItem && appStyles.groupsNavIconActive]} /><View style={[appStyles.groupsNavBody, appStyles.groupsNavBodyLeft, selectedItem && appStyles.groupsNavIconActive]} /><View style={[appStyles.groupsNavBody, appStyles.groupsNavBodyRight, selectedItem && appStyles.groupsNavIconActive]} /></View> : <Text style={[appStyles.navIcon, selectedItem && appStyles.navIconActive]}>{icon}</Text>}</View><Text numberOfLines={1} style={[appStyles.navLabel, selectedItem && appStyles.navLabelActive]}>{label}</Text></TouchableOpacity>;
+  })}</View>;
   const renderButton = ({ title, onPress, secondary = false, disabled = false }: { title: string; onPress: () => void; secondary?: boolean; disabled?: boolean }) => <TouchableOpacity disabled={disabled} onPress={onPress} style={[appStyles.button, secondary && appStyles.buttonSecondary, disabled && appStyles.buttonDisabled]}><Text style={[appStyles.buttonText, secondary && appStyles.buttonTextSecondary]}>{title}</Text></TouchableOpacity>;
 
   if (authLoading) return <SafeAreaView style={appStyles.safe}><StatusBar barStyle={darkMode ? "light-content" : "dark-content"} /></SafeAreaView>;
@@ -548,7 +739,7 @@ const renderSearch = () => <View style={appStyles.search}><TouchableOpacity acce
   const firstName = profileName.split(/\s+/)[0] || 'Leitora';
   const profileInitial = profileName.charAt(0).toLocaleUpperCase('pt-BR');
   return <SafeAreaView style={appStyles.safe}><StatusBar barStyle={darkMode ? "light-content" : "dark-content"} />
-    <ScrollView contentContainerStyle={appStyles.content} showsVerticalScrollIndicator={screen === 'Explorar'} persistentScrollbar={screen === 'Explorar'}>
+    <ScrollView ref={mainScrollRef} contentContainerStyle={appStyles.content} showsVerticalScrollIndicator={screen === 'Explorar'} persistentScrollbar={screen === 'Explorar'}>
       {session && screen === 'Início' && <>
                 <View style={appStyles.homeBrand}>
           <View style={appStyles.homeBrandLogo}>
@@ -563,6 +754,9 @@ const renderSearch = () => <View style={appStyles.search}><TouchableOpacity acce
                     <View style={appStyles.homeActions}>
             <TouchableOpacity accessibilityRole="button" accessibilityLabel="Favoritos" onPress={() => open('Favoritos')} style={appStyles.homeActionButton}>
               <Text style={appStyles.homeFavoriteIcon}>{String.fromCharCode(9825)}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Perfil" onPress={() => open('Perfil')} style={appStyles.homeActionButton}>
+              <View style={appStyles.homeProfileIcon}><View style={appStyles.homeProfileHead} /><View style={appStyles.homeProfileBody} /></View>
             </TouchableOpacity>
           </View>
         </View>
@@ -628,6 +822,78 @@ const renderSearch = () => <View style={appStyles.search}><TouchableOpacity acce
           {books.filter(b => featuredBookTitles.includes(b.title)).map(b=><View key={b.title}>{renderBookCard({ book: b })}</View>)}
         </ScrollView>
         </>}
+      </>}
+      {session && screen === 'Clubes' && <>
+        <View style={appStyles.clubScreenHeader}><Text style={appStyles.heading}>Clubes do Livro</Text><Text style={appStyles.subtitle}>Compartilhe leituras e descubra histórias com outras pessoas.</Text></View>
+        <View style={appStyles.clubActionList}>
+          <TouchableOpacity accessibilityRole="button" onPress={() => { setGroupsError(''); setGroupNotice(''); setGroupBookTitle(clubBookOptions[0]?.title ?? ''); setScreen('Criar clube'); }} style={appStyles.clubActionCard}>
+            <View style={appStyles.clubActionIcon}><Text style={appStyles.clubActionIconText}>＋</Text></View><View style={appStyles.clubActionCopy}><Text style={appStyles.clubActionTitle}>Criar um clube</Text><Text style={appStyles.clubActionDescription}>Crie seu próprio clube, escolha as leituras e convide pessoas para participar.</Text></View><Text style={appStyles.clubActionArrow}>›</Text>
+          </TouchableOpacity>
+          <TouchableOpacity accessibilityRole="button" onPress={openClubDiscovery} style={appStyles.clubActionCard}>
+            <View style={appStyles.clubActionIcon}><Text style={appStyles.clubActionIconText}>⌕</Text></View><View style={appStyles.clubActionCopy}><Text style={appStyles.clubActionTitle}>Entrar em um clube</Text><Text style={appStyles.clubActionDescription}>Descubra clubes existentes ou entre em um clube usando um código de convite.</Text></View><Text style={appStyles.clubActionArrow}>›</Text>
+          </TouchableOpacity>
+        </View>
+        {groupNotice ? <View style={appStyles.clubNotice}><Text style={appStyles.successMessage}>{groupNotice}</Text></View> : null}
+        {groupsError ? <Text style={appStyles.errorMessage}>{groupsError}</Text> : null}
+        <Text style={appStyles.sectionTitle}>Seus clubes</Text>
+        {groupsLoading ? <Text style={appStyles.muted}>Carregando seus clubes...</Text> : myReadingGroups.length ? myReadingGroups.map(group => <TouchableOpacity accessibilityRole="button" key={group.group_id} onPress={() => openMyReadingGroup(group)} style={appStyles.clubListCard}><View style={appStyles.clubListIcon}><Text style={appStyles.clubListIconText}>{'\u{1F4D6}'}</Text></View><View style={appStyles.clubListCopy}><Text numberOfLines={1} style={appStyles.bookTitle}>{group.name}</Text><Text numberOfLines={1} style={appStyles.muted}>{group.book_title} {'\u00b7'} {group.member_count ?? 1} pessoas</Text></View><Text style={appStyles.clubActionArrow}>{'\u203a'}</Text></TouchableOpacity>) : <Text style={appStyles.muted}>Seus clubes aparecerão aqui quando você criar ou entrar em um.</Text>}
+      </>}
+      {session && screen === 'Criar clube' && <>
+        <TouchableOpacity accessibilityRole="button" onPress={() => setScreen('Clubes')}><Text style={appStyles.back}>‹ <Text style={appStyles.muted}>Clubes</Text></Text></TouchableOpacity>
+        <Text style={appStyles.heading}>Criar um clube</Text><Text style={appStyles.subtitle}>Escolha um nome e a primeira leitura do grupo.</Text>
+        <TextInput value={groupName} onChangeText={setGroupName} maxLength={50} placeholder="Nome do clube" placeholderTextColor="#91A5A0" style={appStyles.groupInput} />
+        <TextInput value={groupDescription} onChangeText={setGroupDescription} maxLength={300} placeholder="Uma breve descrição (opcional)" placeholderTextColor="#91A5A0" multiline textAlignVertical="top" style={[appStyles.groupInput, appStyles.groupDescriptionInput]} />
+        <View style={appStyles.clubBooksHeader}><Text style={appStyles.clubFieldLabel}>Escolha o primeiro livro</Text>{!borrowedLoading && clubBookOptions.length > 1 ? <View style={appStyles.clubBookArrows}><TouchableOpacity accessibilityRole="button" accessibilityLabel="Livros anteriores" onPress={() => { clubBookScrollOffset.current = Math.max(0, clubBookScrollOffset.current - 170); clubBookScrollRef.current?.scrollTo({ x: clubBookScrollOffset.current, animated: true }); }} style={appStyles.clubArrowButton}><Text style={appStyles.clubArrow}>‹</Text></TouchableOpacity><TouchableOpacity accessibilityRole="button" accessibilityLabel="Próximos livros" onPress={() => { clubBookScrollOffset.current += 170; clubBookScrollRef.current?.scrollTo({ x: clubBookScrollOffset.current, animated: true }); }} style={appStyles.clubArrowButton}><Text style={appStyles.clubArrow}>›</Text></TouchableOpacity></View> : null}</View>
+        {borrowedLoading ? <Text style={appStyles.muted}>Carregando seus livros...</Text> : clubBookOptions.length ? <ScrollView ref={clubBookScrollRef} horizontal showsHorizontalScrollIndicator={false} onScroll={event => { clubBookScrollOffset.current = event.nativeEvent.contentOffset.x; }} scrollEventThrottle={16} contentContainerStyle={appStyles.clubBookChoices}>{clubBookOptions.map(book => <TouchableOpacity key={book.title} accessibilityRole="button" accessibilityState={{ selected: selectedClubBookTitle === book.title }} onPress={() => setGroupBookTitle(book.title)} style={[appStyles.clubBookChoice, selectedClubBookTitle === book.title && appStyles.clubBookChoiceSelected]}><Text numberOfLines={2} style={[appStyles.clubBookChoiceTitle, selectedClubBookTitle === book.title && appStyles.clubBookChoiceTitleSelected]}>{book.title}</Text><Text numberOfLines={1} style={[appStyles.clubBookChoiceAuthor, selectedClubBookTitle === book.title && appStyles.clubBookChoiceTitleSelected]}>{book.author}</Text></TouchableOpacity>)}</ScrollView> : <Text style={appStyles.clubEmptyBooks}>Empreste um livro primeiro para escolher a leitura do clube.</Text>}
+        <View style={appStyles.clubPrivacyRow}><View style={appStyles.clubPrivacyCopy}><Text style={appStyles.bookTitle}>Clube público</Text><Text style={appStyles.muted}>Outras pessoas poderão encontrá-lo na lista de clubes.</Text></View><Switch value={groupIsPublic} onValueChange={setGroupIsPublic} trackColor={{ false: '#D8E2DD', true: '#56A08F' }} thumbColor="#FFFFFF" accessibilityLabel="Deixar clube público" /></View>
+        {groupsError ? <Text style={appStyles.errorMessage}>{groupsError}</Text> : null}{renderButton({ title: groupSubmitting ? 'Criando clube...' : 'Criar clube', onPress: submitCreateReadingGroup, disabled: groupSubmitting || borrowedLoading || clubBookOptions.length === 0 })}
+      </>}
+      {session && screen === 'Detalhes do clube' && selectedReadingGroup && <>
+        <TouchableOpacity accessibilityRole="button" onPress={() => setScreen(selectedReadingGroup.is_member ? 'Clubes' : 'Descobrir clubes')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>Clubes</Text></Text></TouchableOpacity>
+        {selectedReadingGroup.is_member ? <>
+          <Text style={appStyles.heading}>{selectedReadingGroup.name}</Text>
+          <Text style={appStyles.subtitle}>{selectedReadingGroup.book_title} {'\u00b7'} {selectedReadingGroup.book_author}</Text>
+          <View style={appStyles.clubDetailTabs}>{(['Livro', 'Comentários'] as const).map(item => <TouchableOpacity key={item} accessibilityRole="tab" accessibilityState={{ selected: clubTab === item }} onPress={() => setClubTab(item)} style={[appStyles.clubDetailTab, clubTab === item && appStyles.clubDetailTabActive]}><Text style={[appStyles.clubDetailTabText, clubTab === item && appStyles.clubDetailTabTextActive]}>{item}</Text></TouchableOpacity>)}</View>
+          {clubTab === 'Livro' ? <>
+            <View style={appStyles.clubBookHero}>
+              {books.find(book => book.title === selectedReadingGroup.book_title)?.coverImage ? <Image source={books.find(book => book.title === selectedReadingGroup.book_title)!.coverImage!} style={appStyles.clubDetailCover} contentFit="cover" accessibilityLabel={'Capa de ' + selectedReadingGroup.book_title} /> : <View style={appStyles.clubDetailCoverFallback}><Text style={appStyles.clubDetailCoverInitial}>{selectedReadingGroup.book_title.slice(0, 1)}</Text></View>}
+              <Text style={appStyles.clubDetailBookTitle}>{selectedReadingGroup.book_title}</Text>
+              <Text style={appStyles.muted}>{selectedReadingGroup.book_author}</Text>
+            </View>
+            <Text style={appStyles.sectionTitle}>Sobre o clube</Text>
+            <Text style={appStyles.body}>{selectedReadingGroup.description || 'Este clube ainda nao tem uma descricao.'}</Text>
+            <View style={appStyles.clubInviteCard}><Text style={appStyles.clubFieldLabel}>Codigo para convidar pessoas</Text>{clubDetailLoading ? <Text style={appStyles.muted}>Carregando codigo...</Text> : <Text selectable style={appStyles.clubInviteCode}>{clubInviteCode || 'Codigo indisponivel'}</Text>}<Text style={appStyles.muted}>Compartilhe este codigo para outras pessoas entrarem.</Text></View>
+            <TouchableOpacity accessibilityRole="button" disabled={groupSubmitting} onPress={exitReadingGroup} style={[appStyles.leaveClubButton, groupSubmitting && appStyles.buttonDisabled]}><Text style={appStyles.leaveClubText}>{groupSubmitting ? 'Saindo...' : 'Sair do clube'}</Text></TouchableOpacity>
+          </> : <>
+            <Text style={appStyles.sectionTitle}>Comentarios</Text>
+            {clubDetailLoading ? <Text style={appStyles.muted}>Carregando comentarios...</Text> : clubMessages.length ? clubMessages.map(message => <View key={message.id} style={appStyles.clubMessage}><Text style={appStyles.clubMessageAuthor}>{message.user_id === session.user.id ? 'Voce' : 'Membro do clube'}</Text><Text style={appStyles.body}>{message.body}</Text><Text style={appStyles.clubMessageTime}>{new Date(message.created_at).toLocaleString('pt-BR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}</Text></View>) : <Text style={appStyles.muted}>Ainda nao ha comentarios. Comece a conversa sobre a leitura.</Text>}
+            {groupsError ? <Text style={appStyles.errorMessage}>{groupsError}</Text> : null}
+            <TextInput value={clubMessageDraft} onChangeText={setClubMessageDraft} maxLength={1000} multiline placeholder="Escreva um comentario..." placeholderTextColor="#91A5A0" style={[appStyles.groupInput, appStyles.clubMessageInput]} />
+            <TouchableOpacity accessibilityRole="button" disabled={groupSubmitting || !clubMessageDraft.trim()} onPress={postClubMessage} style={[appStyles.clubJoinButton, appStyles.clubSendButton, (groupSubmitting || !clubMessageDraft.trim()) && appStyles.buttonDisabled]}><Text style={appStyles.clubJoinButtonText}>{groupSubmitting ? 'Enviando...' : 'Enviar comentario'}</Text></TouchableOpacity>
+          </>}
+          {groupsError && clubTab === 'Livro' ? <Text style={appStyles.errorMessage}>{groupsError}</Text> : null}
+        </> : <>
+          <Text style={appStyles.heading}>{selectedReadingGroup.name}</Text>
+          <Text style={appStyles.subtitle}>{selectedReadingGroup.book_title} {'\u00b7'} {selectedReadingGroup.book_author}</Text>
+          <Text style={appStyles.muted}>{selectedReadingGroup.member_count ?? 0} pessoas no clube</Text>
+          <Text style={appStyles.sectionTitle}>Sobre o clube</Text>
+          <Text style={appStyles.body}>{selectedReadingGroup.description || 'Este clube ainda nao tem uma descricao.'}</Text>
+          {renderButton({ title: groupSubmitting ? 'Entrando...' : 'Entrar no clube', onPress: () => submitJoinPublicGroup(selectedReadingGroup.group_id, selectedReadingGroup.name), disabled: groupSubmitting })}
+        </>}
+      </>}
+      {session && screen === 'Descobrir clubes' && <>
+        <TouchableOpacity accessibilityRole="button" onPress={() => setScreen('Clubes')}><Text style={appStyles.back}>‹ <Text style={appStyles.muted}>Clubes</Text></Text></TouchableOpacity>
+        <Text style={appStyles.heading}>Entrar em um clube</Text><Text style={appStyles.subtitle}>Explore clubes públicos e participe das leituras com outras pessoas.</Text>
+        <View style={appStyles.clubSearchWrap}><Text style={appStyles.clubSearchIcon}>{'\u2315'}</Text><TextInput value={clubSearchQuery} onChangeText={setClubSearchQuery} placeholder="Buscar por livro ou clube..." placeholderTextColor="#91A5A0" returnKeyType="search" style={appStyles.clubSearchInput} /></View>
+        <View style={appStyles.clubCategoryScroller}>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Categorias anteriores" onPress={() => scrollClubCategories(-1)} style={appStyles.clubCategoryArrowButton}><Text style={appStyles.clubCategoryArrowText}>{'‹'}</Text></TouchableOpacity>
+          <ScrollView ref={clubCategoryScrollRef} horizontal showsHorizontalScrollIndicator={false} style={appStyles.clubCategoryScroll} onScroll={event => { clubCategoryScrollOffset.current = event.nativeEvent.contentOffset.x; }} scrollEventThrottle={16} contentContainerStyle={appStyles.clubCategoryRow}>{clubCategories.map(item => <TouchableOpacity key={item} accessibilityRole="button" accessibilityState={{ selected: clubCategory === item }} onPress={() => setClubCategory(item)} style={[appStyles.clubCategoryChip, clubCategory === item && appStyles.clubCategoryChipActive]}><Text style={[appStyles.clubCategoryText, clubCategory === item && appStyles.clubCategoryTextActive]}>{item}</Text></TouchableOpacity>)}</ScrollView>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Próximas categorias" onPress={() => scrollClubCategories(1)} style={appStyles.clubCategoryArrowButton}><Text style={appStyles.clubCategoryArrowText}>{'›'}</Text></TouchableOpacity>
+        </View>
+        <View style={appStyles.clubListHeading}><Text style={appStyles.sectionTitle}>Clubes públicos</Text><Text style={appStyles.clubSortLabel}>Mais recentes</Text></View>{groupsError ? <Text style={appStyles.errorMessage}>{groupsError}</Text> : null}
+        {groupsLoading ? <Text style={appStyles.muted}>Buscando clubes...</Text> : publicReadingGroups.length ? filteredPublicReadingGroups.length ? filteredPublicReadingGroups.map(group => <View key={group.group_id} style={appStyles.publicClubCard}><TouchableOpacity accessibilityRole="button" accessibilityLabel={"Ver " + group.name} onPress={() => { setSelectedReadingGroup(group); setScreen('Detalhes do clube'); }} style={[appStyles.clubListCopy, { flex: 1 }]}><Text numberOfLines={2} style={appStyles.clubCardTitle}>{group.name}</Text><Text numberOfLines={1} style={appStyles.clubCardBook}>{group.book_title}</Text><Text style={appStyles.clubCardMembers}>{group.member_count ?? 0} membros</Text></TouchableOpacity>{group.is_member ? <Text style={appStyles.clubMemberLabel}>Você participa</Text> : <TouchableOpacity accessibilityRole="button" disabled={groupSubmitting} onPress={() => submitJoinPublicGroup(group.group_id, group.name)} style={[appStyles.clubJoinButton, groupSubmitting && appStyles.buttonDisabled]}><Text style={appStyles.clubJoinButtonText}>Entrar</Text></TouchableOpacity>}</View>) : <Text style={appStyles.muted}>Nenhum clube encontrado para essa busca.</Text> : <Text style={appStyles.muted}>Ainda não há clubes públicos. Volte em breve ou crie um clube público.</Text>}
+        <Text style={appStyles.sectionTitle}>Tem um código de convite?</Text>
+        <View style={appStyles.clubInviteRow}><TextInput value={inviteCode} onChangeText={value => setInviteCode(value.toUpperCase())} autoCapitalize="characters" autoCorrect={false} placeholder="Código de convite" placeholderTextColor="#91A5A0" style={[appStyles.groupInput, appStyles.clubInviteInput]} /><TouchableOpacity accessibilityRole="button" disabled={groupSubmitting} onPress={submitJoinReadingGroup} style={[appStyles.clubJoinButton, groupSubmitting && appStyles.buttonDisabled]}><Text style={appStyles.clubJoinButtonText}>{groupSubmitting ? '...' : 'Entrar'}</Text></TouchableOpacity></View>
       </>}
       {session && screen === 'Explorar' && <>{<View style={[appStyles.header, appStyles.exploreHeader]}><Text style={appStyles.heading}>Explorar livros</Text></View>}<Text style={appStyles.subtitle}>Encontre uma história para chamar de sua.</Text>{renderSearch()}<View style={appStyles.exploreFilterContainer}>{canScrollExploreCategoriesBack && <TouchableOpacity accessibilityRole="button" accessibilityLabel="Voltar categorias" onPress={() => scrollExploreCategories(-1)} style={appStyles.categoryArrowButton}><Text style={appStyles.categoryArrow}>‹</Text></TouchableOpacity>}<ScrollView ref={exploreCategoryScrollRef} horizontal showsHorizontalScrollIndicator={false} onScroll={event => updateExploreCategoryScrollOffset(event.nativeEvent.contentOffset.x)} scrollEventThrottle={16} contentContainerStyle={appStyles.filterRow}>{categories.map(c=><TouchableOpacity key={c} onPress={()=>setCategory(c)} style={[appStyles.chip,category===c&&appStyles.chipActive]}><Text style={[appStyles.chipText,category===c&&appStyles.chipTextActive]}>{c}</Text></TouchableOpacity>)}</ScrollView><TouchableOpacity accessibilityRole="button" accessibilityLabel="Próximas categorias" onPress={() => scrollExploreCategories(1)} style={appStyles.categoryArrowButton}><Text style={appStyles.categoryArrow}>›</Text></TouchableOpacity></View><Text style={appStyles.resultCount}>{filtered.length} livros encontrados</Text>{filtered.map(b=><View key={b.title}>{renderBookCard({ book: b, horizontal: true })}</View>)}</>}
       {session && screen === 'Meus livros' && <><View style={appStyles.myBooksHeader}><Text style={appStyles.myBooksEyebrow}>SUA BIBLIOTECA</Text><Text style={[appStyles.heading, appStyles.myBooksTitle]}>Meus livros</Text></View><Text style={[appStyles.subtitle, appStyles.myBooksSubtitle]}>Acompanhe suas leituras e descubra seu ritmo.</Text><View style={appStyles.segment}>{['Em andamento','Lido anteriormente'].map(t=><TouchableOpacity key={t} onPress={()=>setTab(t)} style={[appStyles.segmentItem,tab===t&&appStyles.segmentSelected]}><Text style={[appStyles.segmentText,tab===t&&appStyles.active]}>{t}</Text></TouchableOpacity>)}</View>{borrowedError ? <Text style={appStyles.errorMessage}>{borrowedError}</Text> : null}{borrowedLoading ? <Text style={appStyles.muted}>Carregando seus empr\u00e9stimos...</Text> : visibleLoans.length > 0 ? visibleLoans.map((loan,i)=>{const b=books.find(x=>x.title===loan.book_title);if(!b)return null;const progress=Math.max(0,Math.min(100,Number(loan.progress_percent)||0));return <TouchableOpacity key={loan.id} style={appStyles.readingRow} onPress={()=>openLoanReader(loan)}><View style={[appStyles.miniCover,{backgroundColor:b.color}]}>{b.coverImage ? <Image source={b.coverImage} style={StyleSheet.absoluteFill} contentFit="cover" accessibilityLabel={"Capa de " + b.title} /> : <Text style={[appStyles.bookInitial, appStyles.miniCoverInitial]}>{b.cover}</Text>}</View><View style={appStyles.readingInfo}><Text numberOfLines={2} style={appStyles.bookTitle}>{b.title}</Text><Text style={appStyles.muted}>{progress>=100?'Leitura concluída':progress>0?'Continuar lendo - página '+loan.current_page+' de '+loan.total_pages:'Começar leitura'}</Text><View style={appStyles.progressTrack}><View style={[appStyles.progressFill,{width:progress+'%',backgroundColor:progressColors[i % progressColors.length]}]}/></View></View><Text style={appStyles.progressNumber}>{Math.round(progress)}%</Text></TouchableOpacity>}) : <View style={appStyles.empty}><Text style={appStyles.emptyIcon}>{tab==='Em andamento'?'\u2197':'\u2713'}</Text><Text style={appStyles.bookTitle}>{tab==='Em andamento'?'Nenhuma leitura em andamento':'Nenhum livro conclu\u00eddo ainda'}</Text><Text style={appStyles.muted}>{tab==='Em andamento'?'Explore o cat\u00e1logo e comece uma leitura.':'Quando um livro chegar a 100%, ele aparecer\u00e1 aqui.'}</Text></View>}<View style={appStyles.stats}><Stat styles={appStyles} value={String(borrowed.length)} label="Emprestados"/><Stat styles={appStyles} value={String(borrowed.filter(loan=>Number(loan.progress_percent)>=100).length)} label={'Conclu\u00eddos'}/><Stat styles={appStyles} value={String(currentReadingProgress)+'%'} label="Progresso atual"/></View></>}
@@ -818,7 +1084,10 @@ const styles = StyleSheet.create({
   homeBrandLogo: { flexDirection: 'row', alignItems: 'center', gap: 9 },
   homeActions: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   homeActionButton: { width: 42, height: 42, borderRadius: 14, backgroundColor: '#F1F5F3', alignItems: 'center', justifyContent: 'center' },
-  homeFavoriteIcon: { fontSize: 25, lineHeight: 30, color: '#526E64' },
+  homeFavoriteIcon: { fontSize: 19, lineHeight: 23, color: '#526E64' },
+  homeProfileIcon: { width: 16, height: 18, alignItems: 'center', justifyContent: 'flex-end', gap: 2 },
+  homeProfileHead: { width: 6, height: 6, borderRadius: 3, borderWidth: 1.2, borderColor: '#8B9994' },
+  homeProfileBody: { width: 13, height: 7, borderWidth: 1.2, borderColor: '#8B9994', borderTopLeftRadius: 7, borderTopRightRadius: 7, borderBottomWidth: 0 },
   searchDivider: { width: 1, height: 21, backgroundColor: '#CBD6D1', marginHorizontal: 8 },
   searchFilterButton: { width: 32, height: 38, alignItems: 'center', justifyContent: 'center' },
   filterIcon: { width: 19, gap: 5 },
@@ -870,7 +1139,7 @@ const styles = StyleSheet.create({
   bannerText: { fontSize: 13, color: '#668078', marginTop: 6, lineHeight: 19 },
   bannerLink: { fontSize: 13, fontWeight: '700', color: '#398A78', marginTop: 10 },
   bottom: { minHeight: 72, borderTopWidth: 1, borderColor: '#EEF1EF', backgroundColor: '#FFFFFF', flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 6 },
-  navItem: { flex: 1, minHeight: 56, alignItems: 'center', justifyContent: 'center', borderRadius: 15, marginHorizontal: 3 },
+  navItem: { flex: 1, minWidth: 0, minHeight: 56, alignItems: 'center', justifyContent: 'center', borderRadius: 15, marginHorizontal: 2 },
   navItemActive: { backgroundColor: '#EDF6F2' },
   navIconSlot: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },
   navIcon: { fontSize: 27, color: '#8B9994', fontWeight: '500', lineHeight: 28 },
@@ -884,9 +1153,49 @@ const styles = StyleSheet.create({
   profileNavHead: { width: 8, height: 8, borderRadius: 4, borderWidth: 1.5, borderColor: '#8B9994' },
   profileNavBody: { width: 17, height: 9, borderWidth: 1.5, borderColor: '#8B9994', borderTopLeftRadius: 9, borderTopRightRadius: 9, borderBottomWidth: 0 },
   profileNavIconActive: { borderColor: '#398A78' },
-  navLabel: { fontSize: 11, color: '#8B9994', marginTop: 3 },
+  groupsNavIcon: { width: 25, height: 22, position: 'relative' },
+  groupsNavHead: { position: 'absolute', width: 7, height: 7, borderRadius: 4, borderWidth: 1.5, borderColor: '#8B9994' },
+  groupsNavHeadLeft: { left: 3, top: 1 }, groupsNavHeadRight: { right: 3, top: 1 },
+  groupsNavBody: { position: 'absolute', width: 11, height: 7, borderWidth: 1.5, borderColor: '#8B9994', borderTopLeftRadius: 7, borderTopRightRadius: 7, borderBottomWidth: 0, bottom: 1 },
+  groupsNavBodyLeft: { left: 0 }, groupsNavBodyRight: { right: 0 }, groupsNavIconActive: { borderColor: '#398A78' },
+  navLabel: { fontSize: 10, color: '#8B9994', marginTop: 3 },
   navLabelActive: { color: '#3A9A83', fontWeight: '700' },
   active: { color: '#3A9A83', fontWeight: '700' },
+  clubScreenHeader: { marginTop: 8 }, clubActionList: { gap: 14, marginTop: 34, marginBottom: 18 },
+  clubActionCard: { minHeight: 132, borderRadius: 22, borderWidth: 1, borderColor: '#E3ECE7', backgroundColor: '#FFFFFF', padding: 18, flexDirection: 'row', alignItems: 'center', gap: 14 },
+  clubActionIcon: { width: 52, height: 52, borderRadius: 18, backgroundColor: '#EDF3F0', alignItems: 'center', justifyContent: 'center' },
+  clubActionIconText: { color: '#4A9888', fontSize: 29, lineHeight: 34, fontWeight: '500' },
+  clubActionCopy: { flex: 1, minWidth: 0 }, clubActionTitle: { color: '#263C37', fontSize: 16, fontWeight: '700' },
+  clubActionDescription: { color: '#7B8E88', fontSize: 12, lineHeight: 18, marginTop: 6 }, clubActionArrow: { color: '#56A08F', fontSize: 26 },
+  clubNotice: { backgroundColor: '#EDF3F0', borderRadius: 14, padding: 14, marginBottom: 10 },
+  clubDetailTabs: { flexDirection: 'row', gap: 8, backgroundColor: '#F1F5F3', padding: 4, borderRadius: 14, marginVertical: 18 }, clubDetailTab: { flex: 1, alignItems: 'center', paddingVertical: 10, borderRadius: 11 }, clubDetailTabActive: { backgroundColor: '#FFFFFF' }, clubDetailTabText: { color: '#82928D', fontSize: 12, fontWeight: '600' }, clubDetailTabTextActive: { color: '#3D8577' },
+  clubBookHero: { alignItems: 'center', paddingVertical: 16 }, clubDetailCover: { width: 150, height: 220, borderRadius: 12, backgroundColor: '#EDF3F0' }, clubDetailCoverFallback: { width: 150, height: 220, borderRadius: 12, backgroundColor: '#EDF3F0', alignItems: 'center', justifyContent: 'center' }, clubDetailCoverInitial: { color: '#4A9888', fontSize: 46, fontWeight: '700' }, clubDetailBookTitle: { color: '#263C37', fontSize: 16, fontWeight: '700', marginTop: 14 },
+  clubInviteCard: { backgroundColor: '#F3F7F5', borderRadius: 16, padding: 16, marginTop: 20, gap: 7 }, clubInviteCode: { color: '#3D8577', fontSize: 22, fontWeight: '700', letterSpacing: 2 }, leaveClubButton: { alignItems: 'center', padding: 14, marginTop: 20, borderRadius: 14, borderWidth: 1, borderColor: '#E6D8D6' }, leaveClubText: { color: '#A65F59', fontSize: 13, fontWeight: '700' },
+  clubMessage: { backgroundColor: '#F5F8F6', borderRadius: 14, padding: 13, marginBottom: 10 }, clubMessageAuthor: { color: '#3D8577', fontSize: 12, fontWeight: '700', marginBottom: 5 }, clubMessageTime: { color: '#82928D', fontSize: 10, marginTop: 7 }, clubMessageInput: { minHeight: 84 }, clubSendButton: { alignSelf: 'flex-end', marginTop: 10 },
+
+  clubListCard: { minHeight: 70, flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12, borderBottomWidth: 1, borderColor: '#E9EFEC' },
+  clubListIcon: { width: 42, height: 42, borderRadius: 14, backgroundColor: '#EDF3F0', alignItems: 'center', justifyContent: 'center' },
+  clubListIconText: { fontSize: 19 }, clubListCopy: { flex: 1, minWidth: 0 },
+  groupInput: { minHeight: 50, borderWidth: 1, borderColor: '#DCE9E3', borderRadius: 14, paddingHorizontal: 15, paddingVertical: 12, fontSize: 14, color: '#263C37', backgroundColor: '#FFFFFF', marginTop: 16 },
+  groupDescriptionInput: { minHeight: 96 }, clubFieldLabel: { color: '#52665F', fontSize: 13, fontWeight: '700', marginTop: 22 },
+  clubBookChoices: { gap: 10, paddingVertical: 12 },
+  clubBooksHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  clubBookArrows: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  clubArrowButton: { width: 34, height: 34, borderRadius: 12, backgroundColor: '#EDF3F0', alignItems: 'center', justifyContent: 'center', marginTop: 10 },
+  clubArrow: { color: '#4A9888', fontSize: 25, lineHeight: 28, fontWeight: '600' },
+  clubEmptyBooks: { color: '#7B8E88', fontSize: 12, lineHeight: 18, backgroundColor: '#EDF3F0', borderRadius: 14, padding: 14, marginTop: 10 },
+  clubBookChoice: { width: 150, minHeight: 78, justifyContent: 'center', borderRadius: 15, borderWidth: 1, borderColor: '#E3ECE7', backgroundColor: '#FFFFFF', padding: 12 },
+  clubBookChoiceSelected: { backgroundColor: '#EDF3F0', borderColor: '#56A08F' }, clubBookChoiceTitle: { color: '#40534C', fontSize: 12, fontWeight: '700' },
+  clubBookChoiceTitleSelected: { color: '#3D8577' }, clubBookChoiceAuthor: { color: '#82928D', fontSize: 10, marginTop: 5 },
+  clubPrivacyRow: { flexDirection: 'row', alignItems: 'center', gap: 14, marginTop: 12, paddingVertical: 12 },
+  clubPrivacyCopy: { flex: 1 }, clubInviteRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 12 },
+  clubInviteInput: { flex: 1, minWidth: 0, marginTop: 0 }, clubJoinButton: { minWidth: 74, minHeight: 46, paddingHorizontal: 16, borderRadius: 14, backgroundColor: '#56A08F', alignItems: 'center', justifyContent: 'center' },
+  clubJoinButtonText: { color: '#FFFFFF', fontSize: 13, fontWeight: '700' },
+  clubSearchWrap: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 10, borderRadius: 16, backgroundColor: '#F3F7F5', paddingHorizontal: 14, marginTop: 16, marginBottom: 12 }, clubSearchIcon: { color: '#4A9888', fontSize: 21 }, clubSearchInput: { flex: 1, minWidth: 0, minHeight: 48, color: '#263C37', fontSize: 13 },
+  clubCategoryScroller: { flexDirection: 'row', alignItems: 'center', gap: 5 }, clubCategoryScroll: { flex: 1, minWidth: 0 }, clubCategoryArrowButton: { width: 28, height: 32, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: '#EDF3F0' }, clubCategoryArrowText: { color: '#4A9888', fontSize: 21, fontWeight: '600' },
+  clubCategoryRow: { gap: 8, paddingVertical: 12 }, clubCategoryChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 18, backgroundColor: '#F1F5F3' }, clubCategoryChipActive: { backgroundColor: '#4A9888' }, clubCategoryText: { color: '#52665F', fontSize: 11, fontWeight: '600' }, clubCategoryTextActive: { color: '#FFFFFF' }, clubListHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 4, marginBottom: 8 }, clubSortLabel: { color: '#82928D', fontSize: 11 },
+  publicClubCard: { flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 88, paddingVertical: 12, paddingHorizontal: 14, marginBottom: 10, borderWidth: 1, borderColor: '#E9EFEC', borderRadius: 16, backgroundColor: '#FFFFFF' }, clubCardTitle: { color: '#263C37', fontSize: 13, fontWeight: '700' }, clubCardBook: { color: '#667B73', fontSize: 11, marginTop: 4 }, clubCardMembers: { color: '#82928D', fontSize: 10, marginTop: 5 },
+  clubPublicDescription: { color: '#82928D', fontSize: 11, lineHeight: 16, marginTop: 5 }, clubMemberLabel: { color: '#4A9888', fontSize: 11, fontWeight: '600' },
   header: { flexDirection: 'row', alignItems: 'center', gap: 14, marginBottom: 10 },
   exploreHeader: { marginTop: 20, marginBottom: 12 },
   back: { fontSize: 31, color: '#4E9A88', marginBottom: 8 },
@@ -1020,7 +1329,12 @@ const darkOverrides: Record<string, object> = {
   category: { backgroundColor: "#18231F", borderColor: "#34433D" }, categoryText: { color: "#C0CEC8" },
   bookTitle: { color: "#E6F0EC" }, muted: { color: "#9AAEA6" }, banner: { backgroundColor: "#1A3028" }, bannerTitle: { color: "#D7EFE5" }, bannerText: { color: "#A9C2B8" }, bannerLink: { color: "#8BD0B8" },
   bottom: { backgroundColor: "#111A17", borderColor: "#2A3932" }, navItemActive: { backgroundColor: "#1F382F" }, navIcon: { color: "#9AAEA6" }, navIconActive: { color: "#8BD0B8" }, navLabel: { color: "#9AAEA6" }, navLabelActive: { color: "#8BD0B8" },
-  openBookPage: { backgroundColor: "#18231F", borderColor: "#9AAEA6" }, brandPage: { backgroundColor: "#1B2823", borderColor: "#68B79F" }, brandLeaf: { backgroundColor: "#68B79F" }, brandSpine: { backgroundColor: "#68B79F" }, openBookPageActive: { backgroundColor: "#264438", borderColor: "#8BD0B8" }, profileNavHead: { borderColor: "#9AAEA6" }, profileNavBody: { borderColor: "#9AAEA6" }, profileNavIconActive: { borderColor: "#8BD0B8" },
+  openBookPage: { backgroundColor: "#18231F", borderColor: "#9AAEA6" }, brandPage: { backgroundColor: "#1B2823", borderColor: "#68B79F" }, brandLeaf: { backgroundColor: "#68B79F" }, brandSpine: { backgroundColor: "#68B79F" }, openBookPageActive: { backgroundColor: "#264438", borderColor: "#8BD0B8" }, profileNavHead: { borderColor: "#9AAEA6" }, profileNavBody: { borderColor: "#9AAEA6" }, profileNavIconActive: { borderColor: "#8BD0B8" }, groupsNavHead: { borderColor: "#9AAEA6" }, groupsNavBody: { borderColor: "#9AAEA6" }, groupsNavIconActive: { borderColor: "#8BD0B8" },
+  clubActionCard: { backgroundColor: "#18231F", borderColor: "#2C3A34" }, clubActionIcon: { backgroundColor: "#21362F" }, clubActionIconText: { color: "#8BD0B8" }, clubActionTitle: { color: "#E6F0EC" }, clubActionDescription: { color: "#A9B9B2" }, clubActionArrow: { color: "#8BD0B8" }, clubNotice: { backgroundColor: "#1A3028" }, clubListCard: { borderColor: "#2C3A34" }, clubListIcon: { backgroundColor: "#21362F" },
+  clubCategoryArrowButton: { backgroundColor: "#21362F" }, clubCategoryArrowText: { color: "#8BD0B8" },
+  clubSearchWrap: { backgroundColor: "#1B2823" }, clubSearchIcon: { color: "#8BD0B8" }, clubSearchInput: { color: "#EAF3EF" }, clubCategoryChip: { backgroundColor: "#1C2924" }, clubCategoryChipActive: { backgroundColor: "#398A78" }, clubCategoryText: { color: "#B7C6BF" }, clubSortLabel: { color: "#9AAEA6" }, publicClubCard: { backgroundColor: "#18231F", borderColor: "#2C3A34" }, clubCardTitle: { color: "#E6F0EC" }, clubCardBook: { color: "#B3C1BA" }, clubCardMembers: { color: "#9AAEA6" },
+  clubDetailTabActive: { backgroundColor: "#263A32" }, clubDetailTabText: { color: "#9AAEA6" }, clubDetailTabTextActive: { color: "#8BD0B8" }, clubDetailCover: { backgroundColor: "#21362F" }, clubDetailCoverFallback: { backgroundColor: "#21362F" }, clubDetailCoverInitial: { color: "#8BD0B8" }, clubDetailBookTitle: { color: "#E6F0EC" }, clubInviteCard: { backgroundColor: "#1A3028" }, clubInviteCode: { color: "#8BD0B8" }, leaveClubButton: { borderColor: "#5A3D39" }, leaveClubText: { color: "#E0968B" }, clubMessage: { backgroundColor: "#18231F" }, clubMessageAuthor: { color: "#8BD0B8" }, clubMessageTime: { color: "#9AAEA6" },
+  groupInput: { backgroundColor: "#1B2823", borderColor: "#34443D", color: "#EAF3EF" }, clubFieldLabel: { color: "#B3C1BA" }, clubArrowButton: { backgroundColor: "#21362F" }, clubArrow: { color: "#8BD0B8" }, clubEmptyBooks: { backgroundColor: "#1A3028", color: "#A9B9B2" }, clubBookChoice: { backgroundColor: "#18231F", borderColor: "#34443D" }, clubBookChoiceSelected: { backgroundColor: "#1F382F", borderColor: "#68B79F" }, clubBookChoiceTitle: { color: "#E6F0EC" }, clubBookChoiceTitleSelected: { color: "#8BD0B8" }, clubBookChoiceAuthor: { color: "#9AAEA6" }, clubPublicDescription: { color: "#9AAEA6" }, clubMemberLabel: { color: "#8BD0B8" },
   back: { color: "#8BD0B8" }, chip: { backgroundColor: "#1C2924" }, chipActive: { backgroundColor: "#398A78" }, chipText: { color: "#B7C6BF" }, chipTextActive: { color: "#FFFFFF" }, resultCount: { color: "#9AAEA6" },
   readingRow: { backgroundColor: "#18231F", borderColor: "#2C3A34" }, progressTrack: { backgroundColor: "#2B3933" }, progressNumber: { color: "#A9B9B2" }, segment: { backgroundColor: "#1B2823" }, segmentSelected: { backgroundColor: "#2A3932", borderColor: "#3A4A43" }, segmentText: { color: "#A9B9B2" },
   stats: { backgroundColor: "#18231F" }, statValue: { color: "#8BD0B8" }, statLabel: { color: "#9AAEA6" }, detailTitle: { color: "#EAF3EF" }, body: { color: "#B3C1BA" }, metaText: { color: "#B3C1BA" },

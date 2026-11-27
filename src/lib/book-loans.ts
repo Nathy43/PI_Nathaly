@@ -73,9 +73,10 @@ export async function loadBookDocument(bookId: string, userId: string) {
 
   const { data: files, error: listError } = await supabase.storage
     .from(BOOK_CONTENT_BUCKET)
-    .list(bookId, { limit: 10, sortBy: { column: 'name', order: 'asc' } });
+    .list(bookId, { limit: 100, sortBy: { column: 'name', order: 'asc' } });
   if (listError) throw listError;
-  const file = files?.find(item => /\.(epub|pdf)$/i.test(item.name));
+  const file = files?.find(item => /\.epub$/i.test(item.name))
+    ?? files?.find(item => /\.pdf$/i.test(item.name));
   if (!file) return { loan: loan as Pick<BookLoan, 'id' | 'book_title' | 'current_page' | 'total_pages' | 'progress_percent' | 'last_position'>, file: null, format: null as null };
 
   const path = bookId + '/' + file.name;
