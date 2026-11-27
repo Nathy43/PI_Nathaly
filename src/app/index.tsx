@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { router, useFocusEffect } from 'expo-router';
 import { Image } from 'expo-image';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
 import * as Linking from 'expo-linking';
 import * as WebBrowser from 'expo-web-browser';
 import { cancelAllScheduledNotificationsAsync } from '@/lib/device-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '@/lib/supabase';
+import { exchangeGoogleOAuthCode } from '@/lib/google-oauth';
 import { books, getBookRating, isBookRatingEstimated, type Book } from '@/constants/catalog';
 import { borrowBook, listActiveBookLoans, restartBookProgress, type BookLoan } from '@/lib/book-loans';
 import { getPasswordStrength, meetsPasswordRequirements } from '@/lib/password-rules';
@@ -111,6 +113,9 @@ export default function HomeScreen() {
   const [expandedFaq, setExpandedFaq] = useState<string | null>(null);
   const [privacyName, setPrivacyName] = useState(''); const [privacyEmail, setPrivacyEmail] = useState(''); const [privacyPhone, setPrivacyPhone] = useState('');
   const [privacyBusy, setPrivacyBusy] = useState(false); const [privacyNotice, setPrivacyNotice] = useState('');
+  const [deleteAccountEmail, setDeleteAccountEmail] = useState('');
+  const [deleteAccountPassword, setDeleteAccountPassword] = useState('');
+  const [accountDeletionComplete, setAccountDeletionComplete] = useState(false);
   const [newAccountPassword, setNewAccountPassword] = useState(''); const [confirmAccountPassword, setConfirmAccountPassword] = useState('');
   useEffect(() => {
     let mounted = true;
@@ -315,10 +320,56 @@ export default function HomeScreen() {
     catch { setPrivacyNotice('Nao foi possivel conectar. Tente novamente.'); } finally { setPrivacyBusy(false); }
   };
   const requestAccountDeletion = async () => {
-    const subject = encodeURIComponent('Solicita\u00e7\u00e3o de exclus\u00e3o da conta LivroFacil');
-    const body = encodeURIComponent('Ola, gostaria de solicitar a exclusao da minha conta e dos dados associados.\n\nE-mail da conta: ' + (session?.user.email ?? ''));
-    try { await Linking.openURL('mailto:' + supportEmail + '?subject=' + subject + '&body=' + body); }
-    catch { setPrivacyNotice('Nao foi possivel abrir seu e-mail. Escreva para ' + supportEmail + '.'); }
+    const accountEmail = session?.user.email?.trim().toLowerCase();
+    const enteredEmail = deleteAccountEmail.trim().toLowerCase();
+    setPrivacyNotice('');
+    setAccountDeletionComplete(false);
+
+    if (!session?.user.id || !accountEmail) {
+      setPrivacyNotice('Entre novamente na sua conta para continuar.');
+      return;
+    }
+    if (!enteredEmail || enteredEmail !== accountEmail) {
+      setPrivacyNotice('Digite o mesmo e-mail usado nesta conta.');
+      return;
+    }
+    if (!deleteAccountPassword) {
+      setPrivacyNotice('Digite a senha da sua conta para confirmar.');
+      return;
+    }
+
+    setPrivacyBusy(true);
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: enteredEmail,
+        password: deleteAccountPassword,
+      });
+      if (error || data.user?.id !== session.user.id || !data.session?.access_token) {
+        setPrivacyNotice('E-mail ou senha incorretos. A conta n\u00e3o foi exclu\u00edda.');
+        return;
+      }
+
+      const { error: deletionError } = await supabase.functions.invoke('delete-account', {
+        headers: { Authorization: 'Bearer ' + data.session.access_token },
+      });
+      if (deletionError) {
+        setPrivacyNotice('N\u00e3o foi poss\u00edvel excluir. Confirme se a Edge Function delete-account foi publicada no Supabase.');
+        return;
+      }
+
+      setAccountDeletionComplete(true);
+      setPrivacyNotice('Sua conta e os dados associados foram exclu\u00eddos.');
+      setDeleteAccountEmail('');
+      setDeleteAccountPassword('');
+      await supabase.auth.signOut({ scope: 'local' });
+      setScreen('In\u00edcio');
+      setFeedback('Sua conta foi exclu\u00edda com sucesso.');
+    } catch {
+      setPrivacyNotice('N\u00e3o foi poss\u00edvel confirmar ou excluir a conta. Tente novamente.');
+    } finally {
+      setDeleteAccountPassword('');
+      setPrivacyBusy(false);
+    }
   };
 
   const login = async () => {
@@ -348,6 +399,10 @@ export default function HomeScreen() {
   const loginWithGoogle = async () => {
     if (isSubmitting) return;
     setFeedback('');
+    if (Platform.OS !== 'web' && Constants.executionEnvironment === ExecutionEnvironment.StoreClient) {
+      setFeedback('Para testar o login Google no celular, use uma development build do LivroF\u00e1cil. O Expo Go n\u00e3o aceita um scheme pr\u00f3prio para o retorno OAuth.');
+      return;
+    }
     setIsSubmitting(true);
     const redirectTo = Platform.OS === 'web' ? window.location.origin : Linking.createURL('auth/callback');
     try {
@@ -386,8 +441,7 @@ export default function HomeScreen() {
 
       const code = getParam('code');
       if (!code) throw new Error('OAuth authorization code missing');
-      const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
-      if (exchangeError) throw exchangeError;
+      await exchangeGoogleOAuthCode(code);
       setScreen('Início');
       setRegistered(false);
     } catch (error) {
@@ -410,7 +464,7 @@ export default function HomeScreen() {
     setRecoverySent(false);
     setIsSubmitting(true);
     try {
-      const redirectTo = Linking.createURL('reset-password');
+      const redirectTo = Platform.OS === 'web' ? window.location.origin + '/reset-password' : Linking.createURL('reset-password');
       const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), { redirectTo });
       if (error) {
         const message = error.message.toLowerCase();
@@ -606,7 +660,7 @@ const renderSearch = () => <View style={appStyles.search}><TouchableOpacity acce
           <Text style={appStyles.authSwitch}>{authMode === 'Cadastro' || authMode === 'Recuperar senha' ? 'Voltar para o login' : 'Não tem uma conta? Cadastre-se'}</Text>
         </TouchableOpacity>
       </>}
-      {session && screen === 'Perfil' && <><View style={appStyles.profile}><View style={appStyles.avatar}>{profilePhoto ? <Image source={{ uri: profilePhoto }} style={appStyles.avatarImage} contentFit="cover" accessibilityLabel={"Foto de " + profileName} /> : <Text style={appStyles.avatarText}>{profileInitial}</Text>}</View><Text style={appStyles.detailTitle}>{profileName}</Text><Text style={appStyles.muted}>{session?.user.email}</Text></View><View style={appStyles.stats}><Stat styles={appStyles} value={`${borrowed.length}`} label="Empréstimos"/><Stat styles={appStyles} value="5" label="Avaliações"/><Stat styles={appStyles} value={`${favorites.length}`} label="Favoritos"/></View>{[['','Meus livros'],['','Favoritos'],['','Histórico'],['','Configurações'],['','Ajuda e suporte']].map(([ic,l])=><TouchableOpacity key={l} style={appStyles.menuRow} onPress={()=>{const target=l.normalize('NFD').replace(/[\u0300-\u036f]/g,'');if(target==='Historico'){setTab('Lido anteriormente');open('Meus livros')}else if(target==='Configuracoes')open('Configura\u00e7\u00f5es');else if(target==='Ajuda e suporte')open('Ajuda e suporte');else if(target==='Favoritos')open('Favoritos');else if(target==='Meus livros')openMyBooks();else open('Explorar')}}><Text style={appStyles.menuText}>{l}</Text><Text style={appStyles.chevron}>›</Text></TouchableOpacity>)}{renderButton({ title: "Sair da conta", secondary: true, onPress: logout })}</>}
+      {session && screen === 'Perfil' && <><View style={appStyles.profile}><View style={appStyles.avatar}>{profilePhoto ? <Image source={{ uri: profilePhoto }} style={appStyles.avatarImage} contentFit="cover" accessibilityLabel={"Foto de " + profileName} /> : <Text style={appStyles.avatarText}>{profileInitial}</Text>}</View><Text style={[appStyles.detailTitle, { textAlign: 'center' }]}>{profileName}</Text><Text style={[appStyles.muted, { textAlign: 'center' }]}>{session?.user.email}</Text></View><View style={appStyles.stats}><Stat styles={appStyles} value={`${borrowed.length}`} label="Empréstimos"/><Stat styles={appStyles} value="5" label="Avaliações"/><Stat styles={appStyles} value={`${favorites.length}`} label="Favoritos"/></View>{[['','Meus livros'],['','Favoritos'],['','Histórico'],['','Configurações'],['','Ajuda e suporte']].map(([ic,l])=><TouchableOpacity key={l} style={appStyles.menuRow} onPress={()=>{const target=l.normalize('NFD').replace(/[\u0300-\u036f]/g,'');if(target==='Historico'){setTab('Lido anteriormente');open('Meus livros')}else if(target==='Configuracoes')open('Configura\u00e7\u00f5es');else if(target==='Ajuda e suporte')open('Ajuda e suporte');else if(target==='Favoritos')open('Favoritos');else if(target==='Meus livros')openMyBooks();else open('Explorar')}}><Text style={appStyles.menuText}>{l}</Text><Text style={appStyles.chevron}>›</Text></TouchableOpacity>)}{renderButton({ title: "Sair da conta", secondary: true, onPress: logout })}</>}
       {session && screen === 'Favoritos' && <>
         <TouchableOpacity onPress={() => open('Perfil')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>Perfil</Text></Text></TouchableOpacity>
         <Text style={appStyles.heading}>Favoritos</Text>
@@ -662,7 +716,7 @@ const renderSearch = () => <View style={appStyles.search}><TouchableOpacity acce
           <TouchableOpacity style={appStyles.settingRow} onPress={openPersonalData}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>Meus dados pessoais</Text><Text style={appStyles.muted}>Visualizar e editar nome, e-mail e telefone.</Text></View><Text style={appStyles.chevron}>{'\u203a'}</Text></TouchableOpacity>
           <TouchableOpacity style={appStyles.settingRow} onPress={() => { setPrivacyNotice(''); open('Seguranca da conta'); }}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>{'Seguran\u00e7a da conta'}</Text><Text style={appStyles.muted}>Alterar senha e gerenciar sessoes.</Text></View><Text style={appStyles.chevron}>{'\u203a'}</Text></TouchableOpacity>
           <TouchableOpacity style={appStyles.settingRow} onPress={() => open('Politica de privacidade')}><View style={appStyles.preferenceCopy}><Text style={appStyles.bookTitle}>{'Pol\u00edtica de privacidade'}</Text><Text style={appStyles.muted}>Entenda como seus dados sao utilizados.</Text></View><Text style={appStyles.chevron}>{'\u203a'}</Text></TouchableOpacity>
-          <TouchableOpacity style={appStyles.settingRow} onPress={() => { setPrivacyNotice(''); open('Excluir conta'); }}><View style={appStyles.preferenceCopy}><Text style={appStyles.dangerTitle}>Excluir minha conta</Text><Text style={appStyles.muted}>{'Solicite a exclus\u00e3o da conta e dos dados associados.'}</Text></View><Text style={appStyles.chevron}>{'\u203a'}</Text></TouchableOpacity>
+          <TouchableOpacity style={appStyles.settingRow} onPress={() => { setDeleteAccountEmail(''); setDeleteAccountPassword(''); setAccountDeletionComplete(false); setPrivacyNotice(''); open('Excluir conta'); }}><View style={appStyles.preferenceCopy}><Text style={appStyles.dangerTitle}>Excluir minha conta</Text><Text style={appStyles.muted}>{'Solicite a exclus\u00e3o da conta e dos dados associados.'}</Text></View><Text style={appStyles.chevron}>{'\u203a'}</Text></TouchableOpacity>
         </View>
       </>}
       {session && screen === 'Dados pessoais' && <>
@@ -680,7 +734,19 @@ const renderSearch = () => <View style={appStyles.search}><TouchableOpacity acce
         <View style={appStyles.policySection}><Text style={appStyles.bookTitle}>Dados da conta</Text><Text style={appStyles.body}>Nome e e-mail identificam sua conta e permitem o acesso. A autenticacao e gerenciada pelo Supabase.</Text></View><View style={appStyles.policySection}><Text style={appStyles.bookTitle}>Telefone</Text><Text style={appStyles.body}>Se informado, o telefone fica associado aos dados do seu perfil.</Text></View><View style={appStyles.policySection}><Text style={appStyles.bookTitle}>Preferencias do aplicativo</Text><Text style={appStyles.body}>Tema, notificacoes e widget ficam armazenados localmente neste dispositivo.</Text></View><View style={appStyles.policySection}><Text style={appStyles.bookTitle}>{'Solicita\u00e7\u00f5es'}</Text><Text style={appStyles.body}>{'Para pedir acesso, corre\u00e7\u00e3o ou exclus\u00e3o dos dados, escreva para '}{supportEmail}.</Text></View>
       </>}
       {session && screen === 'Excluir conta' && <>
-        <TouchableOpacity onPress={() => open('Privacidade')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>Privacidade</Text></Text></TouchableOpacity><Text style={appStyles.heading}>{'Excluir minha conta'}</Text><Text style={appStyles.subtitle}>{'Solicite a exclus\u00e3o da conta e dos dados associados.'}</Text><View style={appStyles.deleteNotice}><Text style={appStyles.dangerTitle}>Como funciona</Text><Text style={appStyles.body}>Seu pedido sera enviado ao suporte para processamento. A exclusao sera feita apos verificacao da solicitacao.</Text></View>{renderButton({ title: 'Solicitar exclusao por e-mail', onPress: requestAccountDeletion, secondary: true })}<Text style={appStyles.muted}>Abriremos um e-mail para {supportEmail} com o endereco da sua conta preenchido.</Text>{privacyNotice ? <Text style={appStyles.errorMessage}>{privacyNotice}</Text> : null}
+        <TouchableOpacity onPress={() => open('Privacidade')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>Privacidade</Text></Text></TouchableOpacity>
+        <Text style={appStyles.heading}>{'Excluir minha conta'}</Text>
+        <Text style={appStyles.subtitle}>{'Confirme sua identidade para excluir a conta.'}</Text>
+        <View style={appStyles.deleteNotice}>
+          <Text style={appStyles.dangerTitle}>{'Esta a\u00e7\u00e3o \u00e9 permanente'}</Text>
+          <Text style={appStyles.body}>{'Digite o e-mail e a senha atuais da sua conta. Ao confirmar, sua conta e os dados associados ser\u00e3o exclu\u00eddos.'}</Text>
+        </View>
+        <Field styles={appStyles} placeholder="E-mail da conta" value={deleteAccountEmail} onChangeText={setDeleteAccountEmail} keyboardType="email-address" />
+        <Field styles={appStyles} placeholder="Senha da conta" value={deleteAccountPassword} onChangeText={setDeleteAccountPassword} secureTextEntry allowVisibilityToggle />
+        {privacyNotice ? <Text style={accountDeletionComplete ? appStyles.successMessage : appStyles.errorMessage}>{privacyNotice}</Text> : null}
+        <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: privacyBusy }} disabled={privacyBusy} onPress={requestAccountDeletion} style={[appStyles.button, { backgroundColor: '#B34343' }, privacyBusy && appStyles.buttonDisabled]}>
+          <Text style={appStyles.buttonText}>{privacyBusy ? 'Verificando...' : 'Excluir conta definitivamente'}</Text>
+        </TouchableOpacity>
       </>}
       {session && screen === 'Notificações' && <>
         <TouchableOpacity onPress={() => open('Configurações')}><Text style={appStyles.back}>{'\u2039'} <Text style={appStyles.muted}>{'Configura\u00e7\u00f5es'}</Text></Text></TouchableOpacity>
